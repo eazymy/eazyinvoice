@@ -8,6 +8,9 @@ Every installed copy reads .../releases/latest/download/latest.json, so publishi
 two files is all it takes to push the update to everyone.
 
 Usage:  python build-tools/make_release.py ["What's new in this version"]
+
+The notes may hold more than one language: English first, then "### 中文" and/or "### Bahasa Melayu" parts.
+latest.json then gets "notes" (English, which every version reads) plus "notes_i18n": {"zh": ..., "ms": ...}.
 """
 import hashlib
 import json
@@ -29,13 +32,32 @@ os.makedirs(out, exist_ok=True)
 asset = os.path.join(out, "Eazy-Invoice.exe")
 shutil.copy2(exe, asset)
 sha = hashlib.sha256(open(asset, "rb").read()).hexdigest()
+LANG_HEADINGS = {"中文": "zh", "chinese": "zh", "bahasa melayu": "ms", "melayu": "ms", "malay": "ms"}
+
+
+def split_notes(text):
+    """English part (before the first "### " heading) and {lang: text} for the language headings after it."""
+    parts = re.split(r"^###[ \t]+(.+?)[ \t]*$", text, flags=re.M)
+    english, i18n = parts[0].strip(), {}
+    for head, body in zip(parts[1::2], parts[2::2]):
+        lang = LANG_HEADINGS.get(head.strip().lower())
+        if lang and body.strip():
+            i18n[lang] = body.strip()
+        elif body.strip():  # some other heading: keep it with the English text
+            english += f"\n\n### {head}\n{body.strip()}"
+    return english.strip(), i18n
+
+
 notes = sys.argv[1] if len(sys.argv) > 1 else f"Eazy Invoice {version}"
+english, i18n = split_notes(notes)
 manifest = {
     "version": version,
     "url": f"https://github.com/{repo}/releases/download/v{version}/Eazy-Invoice.exe",
     "sha256": sha,
-    "notes": notes,
+    "notes": english or f"Eazy Invoice {version}",
 }
+if i18n:
+    manifest["notes_i18n"] = i18n
 with open(os.path.join(out, "latest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=2)
 print(json.dumps(manifest, indent=2, ensure_ascii=False))

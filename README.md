@@ -74,6 +74,7 @@ workflow run as an artifact.
 
 1. Raise `APP_VERSION` at the top of `eazy_invoice.py` (for example `2.0.1`).
 2. Add a `## 2.0.1` section to `CHANGELOG.md`. It becomes the "What's new" text users see in the update dialog.
+   Write it in English; a `### 中文` and/or `### Bahasa Melayu` part under it is shown to users of that language.
 3. Push to `main`. The workflow sees that `v2.0.1` has no release yet, builds `Eazy-Invoice.exe`, checks it,
    writes `latest.json` (version, download link, SHA-256) and publishes the release with the tag `v2.0.1`.
 
