@@ -488,52 +488,234 @@ def api_company_create(h, q):
     return {"ok": True, "id": cid, "previous": prev}
 
 
+def _check_company_password(cid, password):
+    db_path = company_paths(cid)[0]
+    c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        st = dict(c.execute("SELECT key,value FROM settings WHERE key IN ('password_hash','password_salt')").fetchall())
+    finally:
+        c.close()
+    if not st.get("password_hash"):
+        return True
+    time.sleep(0.4)
+    return secrets.compare_digest(hash_pw(str(password or ""), st.get("password_salt") or "00"), st["password_hash"])
+
+
+def archive_company(cid, reg):
+    """Move a company's files to deleted-companies/<name> <date time>/ (nothing is erased). Updates reg."""
+    db_path, backup_dir = company_paths(cid)
+    name = company_info(cid)["name"].strip()
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", name).strip(" .")[:60] or cid
+    dest = os.path.join(DELETED_DIR, f"{safe} {datetime.datetime.now():%Y-%m-%d %H%M%S}")
+    n = 2
+    while os.path.exists(dest):
+        dest = os.path.join(DELETED_DIR, f"{safe} {datetime.datetime.now():%Y-%m-%d %H%M%S} ({n})")
+        n += 1
+    os.makedirs(DELETED_DIR, exist_ok=True)
+    try:
+        if cid == "main":  # the original files sit directly in the data folder
+            os.makedirs(dest)
+            for f in (db_path, db_path + "-journal", db_path + "-wal", db_path + "-shm"):
+                if os.path.exists(f):
+                    shutil.move(f, os.path.join(dest, os.path.basename(f)))
+            if os.path.isdir(backup_dir):
+                shutil.move(backup_dir, os.path.join(dest, "backups"))
+            reg["main_deleted"] = True
+        else:
+            shutil.move(os.path.dirname(db_path), dest)
+    except OSError as e:
+        raise ApiError(f"Could not move the company's files ({e.__class__.__name__}). Close any program using them and try again.")
+    if cid in reg["order"]:
+        reg["order"].remove(cid)
+    SESSIONS.pop(cid, None)
+    return dest
+
+
+def new_company_slot():
+    cid = "c" + secrets.token_hex(4)
+    while os.path.exists(os.path.join(COMPANIES_DIR, cid)):
+        cid = "c" + secrets.token_hex(4)
+    os.makedirs(os.path.join(COMPANIES_DIR, cid), exist_ok=True)
+    return cid
+
+
 def api_company_delete(h, q, cid):
-    """Two checks from the screen (confirm, then type the company name) plus its password if it has one.
-    The data is moved to deleted-companies/, not erased."""
+    """Two checks on screen (confirm, then type the company name) plus its password if it has one.
+    The open company can be deleted too: the app first opens another one (or a new, empty one if it was the only
+    company, so the set-up screen shows). The data is moved to deleted-companies/, not erased."""
     b = h.body()
     with COMPANY_LOCK:
         reg = load_registry()
         if cid not in reg["order"]:
             raise ApiError("That company was not found.", 404)
-        if cid == STATE["company"]:
-            raise ApiError("Open another company first. The company you are using cannot be deleted.")
-        if len(reg["order"]) < 2:
-            raise ApiError("This is your only company.")
-        db_path, backup_dir = company_paths(cid)
         info = company_info(cid)
-        name = info["name"].strip()
-        if info["onboarded"] and str(b.get("name") or "").strip() != name:
+        if info["onboarded"] and str(b.get("name") or "").strip() != info["name"].strip():
             raise ApiError("The company name does not match. Type it exactly as shown.")
-        if info["has_password"]:
-            c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        if info["has_password"] and not _check_company_password(cid, b.get("password")):
+            raise ApiError("Wrong password for that company.", 400)
+        was_open = cid == STATE["company"]
+        if was_open:
+            shared = {k: v for k, v in get_settings().items() if k in APP_WIDE_KEYS}
+            others = [o for o in reg["order"] if o != cid and company_info(o)["onboarded"]]
+            if others:
+                use_company(others[0])
+            else:  # it was the only company: start a fresh, empty one
+                new = new_company_slot()
+                use_company(new)
+                put_settings(shared)
+                reg["order"].append(new)
+            reg["active"] = STATE["company"]
+        dest = archive_company(cid, reg)
+        save_registry(reg)
+    return {"ok": True, "moved_to": dest, "was_open": was_open, "active": STATE["company"]}
+
+
+def api_reset(h, q):
+    """Settings > Reset: every company is moved to deleted-companies/ and the app starts like new.
+    On the set-up screen the app then offers to bring any of that data back (found_data)."""
+    if str(h.body().get("confirm") or "").strip().upper() != "RESET":
+        raise ApiError("Type RESET to confirm.")
+    with COMPANY_LOCK:
+        lang = get_settings().get("lang") or "en"
+        reg = load_registry()
+        use_company_none()
+        moved = [archive_company(cid, reg) for cid in list(reg["order"])]
+        reg = {"order": ["main"], "active": "main", "main_deleted": False}
+        save_registry(reg)
+        SESSIONS.clear()
+        use_company("main")
+        put_settings({"lang": lang})
+    return {"ok": True, "moved": len(moved)}
+
+
+def use_company_none():
+    """Point the app away from every company file (so they can be moved)."""
+    global DB_PATH, BACKUP_DIR
+    DB_PATH, BACKUP_DIR = os.path.join(DATA_DIR, "reset-in-progress.db"), os.path.join(DATA_DIR, "backups-reset")
+    STATE["company"] = "none"
+
+
+def found_data():
+    """Company data kept in deleted-companies/ (after a delete or a reset) that could be brought back."""
+    out = []
+    if not os.path.isdir(DELETED_DIR):
+        return out
+    for d in sorted(os.listdir(DELETED_DIR), key=lambda x: os.path.getmtime(os.path.join(DELETED_DIR, x)), reverse=True):
+        path = os.path.join(DELETED_DIR, d, "eazy_invoice.db")
+        if not os.path.isfile(path):
+            continue
+        ok, onboarded = db_is_ours(path)
+        if not (ok and onboarded):
+            continue
+        item = {"folder": d, "name": "", "currency": "", "invoices": 0, "customers": 0, "has_password": False,
+                "date": datetime.datetime.fromtimestamp(os.path.getmtime(os.path.join(DELETED_DIR, d))).strftime("%Y-%m-%d")}
+        try:
+            c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
             try:
-                s = dict(c.execute("SELECT key,value FROM settings WHERE key IN ('password_hash','password_salt')").fetchall())
+                st = dict(c.execute("SELECT key,value FROM settings WHERE key IN ('company_name','currency','password_hash')").fetchall())
+                item.update(name=st.get("company_name") or d, currency=st.get("currency") or "", has_password=bool(st.get("password_hash")),
+                            invoices=c.execute("SELECT COUNT(*) FROM invoices").fetchone()[0],
+                            customers=c.execute("SELECT COUNT(*) FROM customers").fetchone()[0])
             finally:
                 c.close()
-            time.sleep(0.4)
-            if not secrets.compare_digest(hash_pw(str(b.get("password") or ""), s.get("password_salt") or "00"), s.get("password_hash") or ""):
-                raise ApiError("Wrong password for that company.", 400)
-        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", name).strip(" .")[:60] or cid
-        dest = os.path.join(DELETED_DIR, f"{safe} {datetime.datetime.now():%Y-%m-%d %H%M%S}")
-        os.makedirs(DELETED_DIR, exist_ok=True)
+        except sqlite3.Error:
+            continue
+        out.append(item)
+    return out
+
+
+def api_found_data(h, q):
+    return {"found": found_data()}
+
+
+def api_found_import(h, q):
+    """Bring a kept company back into the company being set up (which must still be new and empty)."""
+    folder = str(h.body().get("folder") or "")
+    with COMPANY_LOCK:
+        if folder not in {f["folder"] for f in found_data()}:
+            raise ApiError("That data was not found.", 404)
+        info = company_info(STATE["company"])
+        if info["onboarded"] or not info.get("empty", True):
+            raise ApiError("Data can only be brought back into a new, empty company.")
+        src_dir = os.path.join(DELETED_DIR, folder)
+        copy_db(os.path.join(src_dir, "eazy_invoice.db"), DB_PATH)
+        init_db()
+        old_backups = os.path.join(src_dir, "backups")
+        if os.path.isdir(old_backups):
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            for f in os.listdir(old_backups):
+                if not os.path.exists(os.path.join(BACKUP_DIR, f)):
+                    try:
+                        shutil.move(os.path.join(old_backups, f), os.path.join(BACKUP_DIR, f))
+                    except OSError:
+                        pass
+        shutil.rmtree(src_dir, ignore_errors=True)  # its data is the open company again
+        sessions().clear()
+    s_ = get_settings()
+    return {"ok": True, "company_name": s_.get("company_name"), "locked": bool(s_.get("password_hash"))}
+
+
+# --------------------------------------------------------------------------- desktop shortcut & restart
+
+def can_make_shortcut():
+    return FROZEN and os.name == "nt"
+
+
+def api_shortcut(h, q):
+    """Put a shortcut on the Windows desktop. For a company other than the first one it opens that company."""
+    if not can_make_shortcut():
+        raise ApiError("Desktop shortcuts can be made by the Windows app only.")
+    cid = str(h.body().get("company") or STATE["company"])
+    reg = load_registry()
+    if cid not in reg["order"]:
+        raise ApiError("That company was not found.", 404)
+    name = company_info(cid)["name"].strip()
+    single = len(reg["order"]) == 1
+    label = APP_NAME if single else f"{APP_NAME} - {name}"
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", label).strip(" .")[:80] or APP_NAME
+    exe = os.path.abspath(sys.executable)
+    env = dict(os.environ, EZ_NAME=label, EZ_EXE=exe, EZ_DIR=os.path.dirname(exe), EZ_ARGS="" if single else f"--company {cid}")
+    script = ("$d=[Environment]::GetFolderPath('Desktop');$p=Join-Path $d ($env:EZ_NAME+'.lnk');"
+              "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p);$s.TargetPath=$env:EZ_EXE;$s.Arguments=$env:EZ_ARGS;"
+              "$s.WorkingDirectory=$env:EZ_DIR;$s.IconLocation=$env:EZ_EXE+',0';$s.Description='Eazy Invoice';$s.Save();Write-Output $p")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                           env=env, capture_output=True, text=True, timeout=30, creationflags=0x08000000)  # CREATE_NO_WINDOW
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ApiError(f"Could not make the shortcut ({e.__class__.__name__}).")
+    path = (r.stdout or "").strip().splitlines()[-1:] or [""]
+    if r.returncode != 0 or not path[0] or not os.path.isfile(path[0]):
+        raise ApiError("Could not make the shortcut on the desktop.")
+    return {"ok": True, "path": path[0], "label": label}
+
+
+def spawn_new_copy(args):
+    """Start this .exe again as a separate program (used to restart after an update).
+    It must unpack into its own temp folder: without a fresh PyInstaller environment it would reuse this copy's
+    folder, and Windows then shows "Failed to remove temporary directory" when this copy exits."""
+    exe = os.path.abspath(sys.executable)
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("_PYI_", "_MEI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([exe] + list(args), close_fds=True, creationflags=flags, env=env, cwd=os.path.dirname(exe))
+
+
+def restart_app(args):
+    """Stop this copy (server, tray, window) and start a fresh one with `args`."""
+    srv = STATE["server"]
+    srv.shutdown()
+    srv.server_close()
+    stop_tray()
+    spawn_new_copy(args)
+    win = STATE.get("window")
+    if win:  # close the window normally so WebView2 lets go of its files, then leave
         try:
-            if cid == "main":  # the original files sit directly in the data folder
-                os.makedirs(dest)
-                for f in (db_path, db_path + "-journal", db_path + "-wal", db_path + "-shm"):
-                    if os.path.exists(f):
-                        shutil.move(f, os.path.join(dest, os.path.basename(f)))
-                if os.path.isdir(backup_dir):
-                    shutil.move(backup_dir, os.path.join(dest, "backups"))
-                reg["main_deleted"] = True
-            else:
-                shutil.move(os.path.dirname(db_path), dest)
-        except OSError as e:
-            raise ApiError(f"Could not move the company's files ({e.__class__.__name__}). Close any program using them and try again.")
-        reg["order"].remove(cid)
-        save_registry(reg)
-        SESSIONS.pop(cid, None)
-    return {"ok": True, "moved_to": dest}
+            STATE["quitting"] = True
+            win.destroy()
+        except Exception:  # noqa
+            pass
+        time.sleep(1.0)
+    os._exit(0)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -999,6 +1181,7 @@ def api_settings_get(h, q):
     out["db_path"] = DB_PATH
     out["version"] = APP_VERSION
     out["can_self_update"] = FROZEN and os.name == "nt"
+    out["can_shortcut"] = can_make_shortcut()
     out["releases_page"] = RELEASES_PAGE
     out["native"] = bool(STATE.get("window"))
     out["tray"] = bool(STATE.get("tray"))
@@ -1649,17 +1832,7 @@ def api_update_install(h, q):
 
     def restart():
         time.sleep(0.6)
-        srv = STATE["server"]
-        srv.shutdown()
-        srv.server_close()
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        stop_tray()
-        # The new copy must unpack into its own temp folder. Without this it inherits PyInstaller's variables, reuses
-        # this copy's folder, and Windows then shows "Failed to remove temporary directory" when this copy exits.
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI_", "_MEI"))}
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        subprocess.Popen([exe, "--port", str(STATE["port"]), "--after-update"], close_fds=True, creationflags=flags, env=env)
-        os._exit(0)
+        restart_app(["--port", str(STATE["port"]), "--after-update"])
     threading.Thread(target=restart, daemon=True).start()
 
 
@@ -1738,6 +1911,10 @@ ROUTES = [
     ("POST", r"/api/update/install", api_update_install),
     ("POST", r"/api/guide", api_guide),
     ("POST", r"/api/companies", api_company_create),
+    ("POST", r"/api/reset", api_reset),
+    ("GET", r"/api/found-data", api_found_data),
+    ("POST", r"/api/found-data/import", api_found_import),
+    ("POST", r"/api/shortcut", api_shortcut),
     ("POST", r"/api/companies/(main|c[0-9a-f]{8})/delete", api_company_delete),
 ]
 
@@ -2415,8 +2592,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError("Forbidden", 403)
             if method == "GET" and path in ("/", "/index.html"):
                 return self.send_bytes(APP_HTML.encode("utf-8"), "text/html; charset=utf-8")
-            if path == "/api/focus" and method == "POST":
-                return self.send_json({"native": bring_to_front()})
+            if path == "/api/focus" and method == "POST":  # a second start (e.g. a company's desktop shortcut)
+                cid = str(self.body().get("company") or "")
+                changed = bool(cid) and cid != STATE["company"] and cid in load_registry()["order"]
+                if changed:
+                    switch_to(cid)
+                native = bring_to_front()
+                if changed and STATE.get("window"):
+                    try:
+                        STATE["window"].evaluate_js("history.replaceState(null,'','#/dashboard');boot()")
+                    except Exception:  # noqa
+                        pass
+                return self.send_json({"native": native})
             if path == "/api/ping":
                 STATE["last_ping"] = time.time()
                 return self.send_json({"app": APP_ID, "version": APP_VERSION})
@@ -2425,6 +2612,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.send_json({"onboarded": s.get("onboarded") == "1",
                                        "locked": bool(s.get("password_hash")) and self.session() not in sessions(),
                                        "company": STATE["company"], "companies": len(load_registry()["order"]),
+                                       "can_shortcut": can_make_shortcut(),
                                        "company_name": s.get("company_name"), "logo": s.get("logo"),
                                        "accent": s.get("accent"), "version": APP_VERSION, "lang": s.get("lang") or "en",
                                        "migrated": bool(STATE.pop("migrated_from", None)),
@@ -2505,10 +2693,12 @@ def ping_existing(port):
         return False
 
 
-def focus_existing(port):
-    """Ask the copy that is already running to bring its window to the front. True if it has a native window."""
+def focus_existing(port, company=None):
+    """Ask the copy that is already running to bring its window to the front (and open `company`).
+    True if it has a native window."""
     try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/focus", method="POST", data=b"{}",
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/focus", method="POST",
+                                     data=json.dumps({"company": company or ""}).encode(),
                                      headers={"X-Eazy": "1", "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=2) as r:
             return bool(json.loads(r.read().decode()).get("native"))
@@ -2755,7 +2945,41 @@ def smoke_companies():
     out["wrong_name_refused"] = "http_error" in call("POST", f"/api/companies/{new.get('id')}/delete", {"name": "x"})
     out["deleted"] = bool(call("POST", f"/api/companies/{new.get('id')}/delete", {"name": "Syarikat Kedua"}).get("ok"))
     out["one_left"] = len(call("GET", "/api/companies").get("companies", [])) == 1
+    # reset, then bring the company back from the set-up screen's list
+    out["reset"] = bool(call("POST", "/api/reset", {"confirm": "RESET"}).get("ok"))
+    found = call("GET", "/api/found-data").get("found", [])
+    out["found_after_reset"] = len(found) >= 1
+    out["brought_back"] = bool(found) and bool(call("POST", "/api/found-data/import", {"folder": found[0]["folder"]}).get("ok"))
+    if can_make_shortcut():
+        r = call("POST", "/api/shortcut", {})
+        out["shortcut"] = bool(r.get("ok")) and os.path.isfile(r.get("path", ""))
+        try:
+            os.remove(r["path"])  # leave the build machine's desktop as it was
+        except (KeyError, OSError):
+            pass
     return out
+
+
+def smoke_restart_parent(out):
+    """--smoke-restart <file>: the build check restarts the app exactly like an update does. The check then makes
+    sure the new copy unpacked into its own temp folder and that both temp folders are gone afterwards."""
+    time.sleep(3)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"parent_mei": getattr(sys, "_MEIPASS", ""), "parent_pid": os.getpid()}, f)
+    restart_app(["--smoke-restart-child", out, "--data-dir", DATA_DIR, "--port", str(STATE["port"])])
+
+
+def smoke_restart_child(out):
+    time.sleep(3)
+    try:
+        with open(out, encoding="utf-8") as f:
+            res = json.load(f)
+    except (OSError, ValueError):
+        res = {}
+    res.update(child_mei=getattr(sys, "_MEIPASS", ""), child_pid=os.getpid(), child_version=APP_VERSION)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(res, f)
+    quit_app()  # a normal quit must clean up too
 
 
 def run_native_window(url):
@@ -2773,6 +2997,9 @@ def run_native_window(url):
         STATE["tray_ok"] = start_tray()
         if smoke:
             win.events.loaded += lambda: threading.Thread(target=smoke_test, args=(win, smoke), daemon=True).start()
+        for flag, fn in (("--smoke-restart", smoke_restart_parent), ("--smoke-restart-child", smoke_restart_child)):
+            if _arg(flag):
+                win.events.loaded += lambda fn=fn, flag=flag: threading.Thread(target=fn, args=(_arg(flag),), daemon=True).start()
         webview.start(gui="edgechromium" if os.name == "nt" else None)
         stop_tray()
         return True
@@ -2793,7 +3020,7 @@ def main():
         srv = Server(("127.0.0.1", port), Handler)
     except OSError:
         if ping_existing(port):  # already running: show that window instead of starting a second copy
-            if not focus_existing(port):
+            if not focus_existing(port, _arg("--company")):
                 open_ui(f"http://127.0.0.1:{port}/")
             return
         srv = Server(("127.0.0.1", 0), Handler)
@@ -2805,6 +3032,12 @@ def main():
     except Exception:  # noqa - never block start-up; the old file stays where it was
         traceback.print_exc()
     use_company(load_registry()["active"])
+    want = _arg("--company")  # a company's desktop shortcut
+    if want and want != STATE["company"] and want in load_registry()["order"]:
+        try:
+            switch_to(want)
+        except Exception:  # noqa
+            traceback.print_exc()
     for cid in load_registry()["order"]:  # daily safety copy of every company
         try:
             auto_backup(14, *company_paths(cid))
@@ -2906,6 +3139,13 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .co-row{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line-2)}
 .co-row:last-of-type{border-bottom:0}
 .co-row .av{width:36px;height:36px;border-radius:10px;font-size:13px}
+.co-acts{display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.btn.ghost.danger{color:var(--red)}.btn.ghost.danger:hover{background:var(--red-soft)}
+.found{border:1px solid color-mix(in srgb,var(--accent) 30%,#fff);background:var(--accent-soft);border-radius:14px;padding:14px 16px;margin-bottom:22px;display:flex;flex-direction:column;gap:10px}
+.found-h{display:flex;gap:10px;align-items:flex-start;color:var(--accent)}
+.found-h b{display:block;color:var(--ink);font-size:14px}.found-h span{color:var(--muted);font-size:12.5px}
+.found-r{display:flex;align-items:center;gap:12px;background:#fff;border-radius:10px;padding:9px 12px}
+#obShortcut{margin-top:18px}
 .ver-link{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:6px;border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:500;padding:7px;border-radius:8px;cursor:pointer}
 .ver-link:hover{background:var(--line-2);color:var(--accent)}
 .lock-cos{margin-top:22px;padding-top:16px;border-top:1px solid var(--line-2);display:flex;flex-direction:column;gap:6px;align-items:stretch}
@@ -3460,41 +3700,60 @@ async function openCoMenu(){
 async function switchCompany(id){
   try{await api('POST','/api/companies/switch',{id})}catch(e){return fail(e)}
   updPopped=updInfo?updInfo.latest:'';  // already offered in this run
-  location.hash='#/dashboard';await boot();
+  history.replaceState(null,'','#/dashboard');await boot();
   if($('#main')&&S&&S.company_name)toast(`Switched to ${S.company_name}`);  // not on the lock screen
 }
 async function addCompany(){
   try{const r=await api('POST','/api/companies');sessionStorage.setItem('ezPrevCo',r.previous)}catch(e){return fail(e)}
-  location.hash='#/dashboard';boot();
+  history.replaceState(null,'','#/dashboard');boot();
 }
-async function deleteCompany(c){
-  if(!await confirmBox('Delete this company?',`<b data-raw>${esc(c.name)}</b><br>All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.`,'Continue'))return;
+async function deleteCompany(c,count){
+  const extra=c.active?(count>1?'<br><br>This is the company you are using. Eazy Invoice opens your other company first.':'<br><br>This is your only company. Eazy Invoice then starts with the set-up screen.'):'';
+  if(!await confirmBox('Delete this company?',`<b data-raw>${esc(c.name)}</b><br>All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.${extra}`,'Continue'))return;
   const el=modal({title:'Type the company name to delete',ok:`${ic('trash',15)} Delete company`,danger:true,body:`
     <p style="margin-top:0">To confirm, type the company name below:<br><b data-raw class="co-name-show">${esc(c.name)}</b></p>
     ${field('Company name','name','',{attrs:'autocomplete="off" spellcheck="false"'})}
     ${c.has_password?field("That company's password",'password','',{type:'password',hint:'This company is protected by a password.'}):''}`,
     onOk:async el=>{const f=formData(el);
       if((f.name||'').trim()!==c.name.trim())throw new Error('The company name does not match. Type it exactly as shown.');
-      await api('POST',`/api/companies/${c.id}/delete`,{name:f.name,password:f.password||''});
-      toast(`${c.name} deleted`);route()}});
+      const r=await api('POST',`/api/companies/${c.id}/delete`,{name:f.name,password:f.password||''});
+      toast(`${c.name} deleted`);
+      if(r.was_open){history.replaceState(null,'','#/dashboard');boot()}else route()}});
   const ok=$('[data-ok]',el),inp=$('[name=name]',el);ok.disabled=true;
   inp.oninput=()=>{ok.disabled=inp.value.trim()!==c.name.trim()};
+}
+async function makeShortcut(id,btn){
+  if(btn)btn.disabled=true;
+  try{await api('POST','/api/shortcut',{company:id});toast('Shortcut added to the desktop');
+    if(btn){btn.innerHTML=`${ic('check',14)} On the desktop`}}catch(e){fail(e);if(btn)btn.disabled=false}
+}
+async function resetApp(){
+  if(!await confirmBox('Reset Eazy Invoice?','Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.','Continue'))return;
+  const el=modal({title:'Type RESET to confirm',ok:`${ic('undo',15)} Reset Eazy Invoice`,danger:true,body:`
+    <p style="margin-top:0">To confirm, type RESET below.</p>${field('Confirm','confirm','',{attrs:'autocomplete="off" spellcheck="false"'})}`,
+    onOk:async el=>{await api('POST','/api/reset',{confirm:formData(el).confirm});history.replaceState(null,'','#/dashboard');boot()}});
+  const ok=$('[data-ok]',el),inp=$('[name=confirm]',el);ok.disabled=true;
+  inp.oninput=()=>{ok.disabled=inp.value.trim().toUpperCase()!=='RESET'};
 }
 async function companiesCard(){
   const box=$('#coList');if(!box)return;
   let d;try{d=await api('GET','/api/companies')}catch(e){return}
   const list=d.companies.filter(c=>c.onboarded||c.active);
   box.innerHTML=list.map(c=>`<div class="co-row">${coAvatar(c)}<div class="co-n"><b data-raw>${esc(c.name||'New company')}</b><small>${esc(c.currency||'')}${c.has_password?' · Password protected':''}</small></div>
-    ${c.active?'<span class="chip s-paid">Open now</span>':`<button class="btn sm" data-open="${c.id}">Open</button><button class="icon-btn del" data-del="${c.id}" title="Delete company">${ic('trash',16)}</button>`}</div>`).join('')
+    <div class="co-acts">${c.active?'<span class="chip s-paid">Open now</span>':`<button class="btn sm" data-open="${c.id}">Open</button>`}
+    ${S.can_shortcut?`<button class="btn sm ghost" data-sc="${c.id}" title="Add a desktop shortcut">${ic('plus',14)} Desktop shortcut</button>`:''}
+    <button class="btn sm ghost danger" data-del="${c.id}">${ic('trash',14)} Delete</button></div></div>`).join('')
     +(list.length<2?`<div class="muted" style="font-size:13px;padding-top:4px">Only one company. Add another to switch between them from the bottom-left corner.</div>`:'');
   $$('[data-open]',box).forEach(b=>b.onclick=()=>switchCompany(b.dataset.open));
-  $$('[data-del]',box).forEach(b=>b.onclick=()=>deleteCompany(list.find(c=>c.id===b.dataset.del)));
+  $$('[data-sc]',box).forEach(b=>b.onclick=()=>makeShortcut(b.dataset.sc,b));
+  $$('[data-del]',box).forEach(b=>b.onclick=()=>deleteCompany(list.find(c=>c.id===b.dataset.del),list.length));
 }
 async function checkUpdatesNow(b){
   b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Checking…';
   try{const u=await api('GET','/api/update/check?force=1');if(u.available){updInfo=u;showUpdBadge();updateModal(u)}else toast(`You have the latest version (${u.current})`)}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}
 }
 function page(title,actions,body,crumb){
+  if(!$('#main'))throw new Locked('page left');  // the screen changed while this page was loading (silent)
   $('#main').innerHTML=`<div class="top"><div>${crumb?`<div class="crumb">${crumb}</div>`:''}<h1>${title}</h1></div><div class="actions">${actions||''}</div></div><div class="content">${body}</div>`;
 }
 async function route(){
@@ -4180,7 +4439,9 @@ async function pgSettings(){
      ${sw('update_check',S.update_check!=='0','Check for updates automatically','Looks for a new version when the app opens. Your data is backed up before every update.')}
      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="updBtn">${ic('refresh',15)} Check for updates now</button>
        ${S.guide_dismissed==='1'?`<button class="btn ghost" id="guideBack">${ic('help',15)} Show the Get-started checklist</button>`:''}</div>
-   </div></div></div></div>`);
+   </div></div>
+   <div class="card set-sec" id="reset"><div class="card-h"><div><h3>Reset Eazy Invoice</h3><div class="desc">Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.</div></div></div><div class="card-b">
+     <div><button class="btn danger" id="resetBtn">${ic('undo',15)} Reset Eazy Invoice…</button></div></div></div></div></div>`);
   $$('[data-to]').forEach(a=>a.onclick=()=>document.getElementById(a.dataset.to).scrollIntoView({behavior:'smooth'}));
   const cur=$('[name=currency]');cur.onchange=()=>{$('[name=currency_symbol]').value=cur.selectedOptions[0].dataset.sym||cur.value};
   $('#logoIn').onchange=async e=>{try{logo=await readLogo(e.target.files[0]);$('#logoPrev').innerHTML=`<img src="${logo}">`;$('#logoRm').hidden=false}catch(err){fail(err)}};
@@ -4203,7 +4464,7 @@ async function pgSettings(){
   const ct=$('[name=close_to_tray]');if(ct)ct.onchange=async e=>{try{S=await api('PUT','/api/settings',{close_to_tray:e.target.checked?'1':'0'});toast(e.target.checked?'Closing the window keeps Eazy Invoice in the tray':'Closing the window quits Eazy Invoice')}catch(err){fail(err)}};
   $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
   $('#updBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
-  $('#coAdd').onclick=addCompany;companiesCard();
+  $('#coAdd').onclick=addCompany;companiesCard();$('#resetBtn').onclick=resetApp;
   {const qs=new URLSearchParams(location.hash.split('?')[1]||'');const sec=qs.get('sec');if(sec&&document.getElementById(sec))setTimeout(()=>document.getElementById(sec).scrollIntoView({behavior:'smooth'}),80)}
   const gb=$('#guideBack');if(gb)gb.onclick=async()=>{try{await api('POST','/api/guide',{dismissed:false});location.hash='#/dashboard'}catch(e){fail(e)}};
   $$('[data-exp]').forEach(b=>b.onclick=()=>exportCsv(b.dataset.exp));
@@ -4309,6 +4570,11 @@ function renderLock(st){
 function renderOnboarding(st){
   const o={company_name:'',logo:'',currency:'MYR',currency_symbol:'RM',lang:LANG};
   const adding=!!(st&&st.companies>1);  // a company added next to existing ones
+  let found=[],shortcutDone=false;  // found = company data kept after a delete or a reset (can be brought back)
+  api('GET','/api/found-data').then(d=>{found=d.found||[];if(found.length&&step===0){const v=$('#obName');if(v)o.company_name=v.value;draw()}}).catch(()=>{});
+  const foundBox=()=>found.length?`<div class="found"><div class="found-h">${ic('db',16)}<div><b>Earlier data found on this computer</b><span>Bring a company back with all its invoices and customers, or start fresh below.</span></div></div>
+      ${found.map(f=>`<div class="found-r"><div class="co-n"><b data-raw>${esc(f.name)}</b><small>${f.invoices} invoices · ${f.customers} customers · kept ${esc(f.date)}${f.has_password?' · Password protected':''}</small></div>
+        <button type="button" class="btn sm primary" data-found="${esc(f.folder)}">${ic('undo',14)} Bring back</button></div>`).join('')}</div>`:'';
   let step=0;
   const preview=()=>`<div class="ob-prev"><div class="pv-top"><div>${o.logo?`<img src="${o.logo}" alt="">`:''}<b>${esc(o.company_name)||'<span class="muted">Your business name</span>'}</b><small>Address · phone · e-mail</small></div>
       <div class="pv-title">INVOICE<small># INV-0001</small></div></div>
@@ -4317,6 +4583,7 @@ function renderOnboarding(st){
   const draw=()=>{
     const body=step===0?`
         ${adding?'':`<div class="lang-pick" data-raw>${LANGS.map(l=>`<button type="button" data-lang="${l[0]}" class="${l[0]===o.lang?'on':''}">${l[1]}</button>`).join('')}</div>`}
+        ${foundBox()}
         <h2>${adding?'Add a new company':"Let's make your first invoice"}</h2>
         <p class="lead">${adding?'It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.':"Start with your business name. That's all — you can add the rest later, when you need it."}</p>
         ${field('Business name','company_name',o.company_name,{req:1,ph:'e.g. Maju Trading',attrs:'autocomplete="organization" id="obName"'})}
@@ -4334,7 +4601,8 @@ function renderOnboarding(st){
           <div><i>${ic('send',18)}</i><b>Send</b><span>By WhatsApp, e-mail or as a PDF.</span></div>
           <div><i>${ic('wallet',18)}</i><b>Get paid</b><span>Record payments, send receipts.</span></div>
           <div><i>${ic('shield',18)}</i><b>Private</b><span>Everything stays on this computer.</span></div>
-        </div>`;
+        </div>
+        ${st&&st.can_shortcut?`<button type="button" class="btn" id="obShortcut" ${shortcutDone?'disabled':''}>${shortcutDone?ic('check',15)+' Shortcut on the desktop':ic('plus',15)+' Add a shortcut to the desktop'}</button>`:''}`;
     $('#root').innerHTML=`<div class="ob"><div class="ob-card">
       <div class="ob-side"><div class="logo" style="padding:0"><div class="logo-mark">${LOGO}</div><div><b style="font-size:17px">Eazy Invoice</b><small style="color:rgba(255,255,255,.75)">Simple invoicing</small></div></div>
         <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
@@ -4344,6 +4612,11 @@ function renderOnboarding(st){
           <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
     </div></div>`;
     const rb=$('#obRestore');if(rb)rb.onclick=()=>restoreBackup(false);
+    $$('[data-found]').forEach(b=>b.onclick=async()=>{b.disabled=true;
+      try{const r=await api('POST','/api/found-data/import',{folder:b.dataset.found});sessionStorage.removeItem('ezPrevCo');
+        history.replaceState(null,'','#/dashboard');await boot();if(!r.locked)toast(`Welcome back, ${r.company_name}`)}catch(e){b.disabled=false;fail(e)}});
+    const sc=$('#obShortcut');if(sc)sc.onclick=async()=>{sc.disabled=true;
+      try{await api('POST','/api/shortcut',{});shortcutDone=true;toast('Shortcut added to the desktop');draw()}catch(e){sc.disabled=false;fail(e)}};
     const cx=$('#obCancel');if(cx)cx.onclick=async()=>{let prev=sessionStorage.getItem('ezPrevCo');
       try{if(!prev){const d=await api('GET','/api/companies');const c=d.companies.find(c=>c.onboarded&&!c.active);prev=c&&c.id}
         if(prev)await switchCompany(prev)}catch(e){fail(e)}};
@@ -5539,6 +5812,10 @@ Object.assign(TR.ms,{"Switch company": "Tukar syarikat", "Your companies": "Syar
 Object.assign(TR.zh,{"Switch company": "切换公司", "Your companies": "你的公司", "New company": "新公司", "Add a company": "添加公司", "Manage companies": "管理公司", "Companies": "公司", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "每家公司有自己的发票、客户、编号和设置。在左下角切换。", "Open now": "使用中", "Open": "打开", "Delete company": "删除公司", "Only one company. Add another to switch between them from the bottom-left corner.": "目前只有一家公司。添加另一家后，就能在左下角切换。", "Delete this company?": "删除这家公司？", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "它的所有发票、客户、商品和设置都会从 Eazy Invoice 移除。资料文件会另存一份在 deleted-companies 文件夹里。", "Type the company name to delete": "输入公司名称来删除", "To confirm, type the company name below:": "请在下面输入公司名称来确认：", "Company name": "公司名称", "That company's password": "这家公司的密码", "This company is protected by a password.": "这家公司设了密码。", "The company name does not match. Type it exactly as shown.": "公司名称不一致，请照上面显示的输入。", "Wrong password for that company.": "这家公司的密码不对。", "Open another company first. The company you are using cannot be deleted.": "请先打开另一家公司。正在使用的公司不能删除。", "This is your only company.": "这是你唯一的公司。", "That company was not found.": "找不到这家公司。", "Open another company": "打开另一家公司", "Add a new company": "添加新公司", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "它会有自己的发票、客户、编号和设置。先填公司名称，其他的以后再补。", "Password protected": "已设密码"});
 TRX.ms.push([/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^Version (\S+) · Check for updates$/,"Versi $1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
 TRX.zh.push([/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^Version (\S+) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
+Object.assign(TR.ms,{"This is the company you are using. Eazy Invoice opens your other company first.": "Ini syarikat yang sedang digunakan. Eazy Invoice akan membuka syarikat lain dahulu.", "This is your only company. Eazy Invoice then starts with the set-up screen.": "Ini satu-satunya syarikat anda. Eazy Invoice kemudian bermula dengan skrin persediaan.", "Shortcut added to the desktop": "Pintasan ditambah ke desktop", "On the desktop": "Di desktop", "Reset Eazy Invoice?": "Set semula Eazy Invoice?", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice bermula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies — tiada yang dipadam, dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm": "Taip RESET untuk mengesahkan", "To confirm, type RESET below.": "Untuk mengesahkan, taip RESET di bawah.", "Confirm": "Sahkan", "Reset Eazy Invoice": "Set semula Eazy Invoice", "Reset Eazy Invoice…": "Set semula Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "Mula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies (tiada yang dipadam), dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm.": "Taip RESET untuk mengesahkan.", "Desktop shortcut": "Pintasan desktop", "Add a desktop shortcut": "Tambah pintasan desktop", "Earlier data found on this computer": "Data lama dijumpai di komputer ini", "Bring a company back with all its invoices and customers, or start fresh below.": "Bawa kembali syarikat dengan semua invois dan pelanggannya, atau mula baharu di bawah.", "Bring back": "Bawa kembali", "Shortcut on the desktop": "Pintasan di desktop", "Add a shortcut to the desktop": "Tambah pintasan ke desktop", "Data can only be brought back into a new, empty company.": "Data hanya boleh dibawa kembali ke syarikat baharu yang kosong.", "That data was not found.": "Data itu tidak dijumpai.", "Desktop shortcuts can be made by the Windows app only.": "Pintasan desktop hanya boleh dibuat oleh aplikasi Windows.", "Could not make the shortcut on the desktop.": "Pintasan tidak dapat dibuat di desktop."});
+Object.assign(TR.zh,{"This is the company you are using. Eazy Invoice opens your other company first.": "这是你正在使用的公司。Eazy Invoice 会先打开你的另一家公司。", "This is your only company. Eazy Invoice then starts with the set-up screen.": "这是你唯一的公司。删除后 Eazy Invoice 会回到初始设置页面。", "Shortcut added to the desktop": "已在桌面添加快捷方式", "On the desktop": "已在桌面", "Reset Eazy Invoice?": "重置 Eazy Invoice？", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice 会像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹——资料不会被删掉，设置页面会询问你要不要导入回来。", "Type RESET to confirm": "输入 RESET 来确认", "To confirm, type RESET below.": "请在下面输入 RESET 来确认。", "Confirm": "确认", "Reset Eazy Invoice": "重置 Eazy Invoice", "Reset Eazy Invoice…": "重置 Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹（资料不会被删掉），设置页面会询问你要不要导入回来。", "Type RESET to confirm.": "请输入 RESET 来确认。", "Desktop shortcut": "桌面快捷方式", "Add a desktop shortcut": "添加桌面快捷方式", "Earlier data found on this computer": "在这台电脑上找到以前的资料", "Bring a company back with all its invoices and customers, or start fresh below.": "可以把公司连同发票和客户一起导入回来，或在下面重新开始。", "Bring back": "导入", "Shortcut on the desktop": "已在桌面添加快捷方式", "Add a shortcut to the desktop": "在桌面添加快捷方式", "Data can only be brought back into a new, empty company.": "资料只能导入到新的空白公司。", "That data was not found.": "找不到这份资料。", "Desktop shortcuts can be made by the Windows app only.": "只有 Windows 版可以建立桌面快捷方式。", "Could not make the shortcut on the desktop.": "无法在桌面建立快捷方式。"});
+TRX.ms.push([/^Welcome back, (.+)$/,"Selamat kembali, $1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} invois · ${b} pelanggan · disimpan ${c}${d?' · Dilindungi kata laluan':''}`]);
+TRX.zh.push([/^Welcome back, (.+)$/,"欢迎回来，$1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} 张发票 · ${b} 位客户 · 保存于 ${c}${d?' · 已设密码':''}`]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],
