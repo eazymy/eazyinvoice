@@ -36,7 +36,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.3.2"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
