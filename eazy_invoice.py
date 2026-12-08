@@ -935,6 +935,7 @@ def api_dashboard(h, q):
         rows = [inv_dict(r) for r in c.execute("SELECT * FROM invoices ORDER BY issue_date DESC, id DESC")]
         pays = [dict(r) for r in c.execute("SELECT date, amount FROM payments")]
         customers = c.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+        quotes = [quote_dict(r) for r in c.execute("SELECT * FROM quotes WHERE status='sent' AND invoice_id IS NULL")]
     active = [r for r in rows if r["status"] not in ("draft", "void")]
     outstanding = sum(r["balance"] for r in active)
     overdue = [r for r in active if r["display_status"] == "overdue"]
@@ -966,8 +967,39 @@ def api_dashboard(h, q):
         "monthly": monthly,
         "recent": rows[:6],
         "attention": sorted(overdue, key=lambda r: r["due_date"] or "")[:5],
+        "todo": todo_list(rows, quotes),
         "guide": guide_state(rows, customers, len(pays)),
     }
+
+
+def todo_list(rows, quotes):
+    """Dashboard "To do today": overdue invoices, invoices due within 3 days, unsent drafts, quotations about to expire."""
+    t = datetime.date.today()
+
+    def days(iso):
+        try:
+            return (datetime.date.fromisoformat(iso) - t).days
+        except (TypeError, ValueError):
+            return None
+    out = []
+    for r in rows:
+        if r["status"] in ("draft", "void"):
+            continue
+        d = days(r["due_date"])
+        if r["balance"] > 0 and d is not None and d <= 3:
+            out.append({"kind": "invoice", "id": r["id"], "number": r["number"], "customer_name": r["customer_name"],
+                        "amount": r["balance"], "reason": "overdue" if d < 0 else "due", "days": abs(d), "order": (0 if d < 0 else 1, d)})
+    for q in quotes:
+        d = days(q["valid_until"])
+        if d is not None and 0 <= d <= 3:
+            out.append({"kind": "quote", "id": q["id"], "number": q["number"], "customer_name": q["customer_name"],
+                        "amount": q["total"], "reason": "quote", "days": d, "order": (2, d)})
+    for r in rows:
+        if r["status"] == "draft":
+            out.append({"kind": "invoice", "id": r["id"], "number": r["number"], "customer_name": r["customer_name"],
+                        "amount": r["total"], "reason": "draft", "days": 0, "order": (3, 0)})
+    out.sort(key=lambda x: x.pop("order"))
+    return {"items": out[:8], "count": len(out)}
 
 
 def guide_state(rows, customers, payments):
@@ -1384,7 +1416,7 @@ def api_quote_share(h, q, qid):
     v = {"company": company, "no": qt["number"], "total": money(qt["total"], s.get("currency_symbol") or s.get("currency") or ""),
          "valid": doc_date(s, qt["valid_until"]), "hi": L["hi"].format(name=name) if name else L["hi0"],
          "bye": L["bye"].format(company=company)}
-    subject, body = (t.format(**v) for t in L["quote"])
+    subject, body = (t.format(**v) for t in L["quote_follow" if q.get("remind", [""])[0] == "1" and qt["status"] != "draft" else "quote"])
     phone = wa_phone(qt["contact"]["phone"], s.get("currency") or "MYR")
     enc = urllib.parse.quote(body)
     return {"kind": "quote", "subject": subject, "message": body, "phone": phone, "phone_raw": qt["contact"]["phone"],
@@ -1409,6 +1441,94 @@ def api_quote_email(h, q, qid):
     qt, data = quote_pdf_bytes(qid)
     send_email(get_settings(), b.get("to"), b.get("subject"), b.get("body"), (pdf_name(qt["number"]), data))
     quote_mark_sent(qid)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- statement of account
+# One customer's unpaid invoices (sent, part-paid, overdue) on one page, with the total still owed.
+
+def load_statement(c, cid):
+    cu = c.execute("SELECT * FROM customers WHERE id=?", (int(cid),)).fetchone()
+    if not cu:
+        raise ApiError("Customer not found.", 404)
+    rows = [inv_dict(r) for r in c.execute("SELECT * FROM invoices WHERE customer_id=? AND status NOT IN ('draft','void') "
+                                            "ORDER BY issue_date, id", (int(cid),))]
+    rows = [r for r in rows if r["balance"] > 0]
+    if not rows:
+        raise ApiError("This customer has no unpaid invoices.")
+    return dict(cu), rows
+
+
+def statement_spec(cu, rows, s):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    t = datetime.date.today()
+    total = sum(r["balance"] for r in rows)
+    overdue = sum(r["balance"] for r in rows if r["display_status"] == "overdue")
+    number = f"SOA-{t:%Y%m%d}-{cu['id']}"
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", cu.get("name") or "").strip(" .")
+    out = []
+    for i, r in enumerate(rows, 1):
+        det = f"{T(s, 'Issue date')} {doc_date(s, r['issue_date'])}"
+        if r["display_status"] == "overdue":
+            det += f" · {T(s, 'Overdue')}"
+        out.append({"no": str(i), "description": r["number"], "details": det, "due": doc_date(s, r["due_date"]),
+                    "total": money(r["total"], sym), "paid": money(r["paid_total"], sym), "bal": money(r["balance"], sym)})
+    totals = []
+    if overdue:
+        totals.append((T(s, "Overdue"), money(overdue, sym), "n"))
+    totals.append((T(s, "Total outstanding"), money(total, sym), "b"))
+    info = (s.get("payment_info") or "").strip()
+    return {
+        "title": T(s, "STATEMENT"), "number": number, "file_title": f"{T(s, 'Statement')} - {name or cu['id']} - {t.isoformat()}",
+        "badge": None, "stamp": None, "stamp_kind": None,
+        "party_label": T(s, "Statement for"), "party": {k: cu.get(k) or "" for k in SNAPSHOT_FIELDS},
+        "facts": [(T(s, "Date"), doc_date(s, t.isoformat())), (T(s, "Unpaid invoices"), str(len(rows)))],
+        "big": (T(s, "Total outstanding"), money(total, sym)),
+        "columns": [("#", 8.0, "L", "no"), (T(s, "Invoice"), None, "L", "description"), (T(s, "Due date"), 28.0, "R", "due"),
+                    (T(s, "Total"), 29.0, "R", "total"), (T(s, "Paid"), 27.0, "R", "paid"), (T(s, "Balance"), 30.0, "R", "bal")],
+        "rows": out, "totals": totals,
+        "blocks": [(T(s, t_), v) for t_, v in (("Payment details", info), ("Notes", T(s, "soa_note"))) if v],
+        "signatures": None,
+    }
+
+
+def statement_pdf(cid):
+    with DB() as c:
+        cu, rows = load_statement(c, cid)
+    s = get_settings()
+    spec = statement_spec(cu, rows, s)
+    return cu, rows, spec["file_title"] + ".pdf", need_fpdf(render_doc_pdf, spec, s)
+
+
+def api_statement_pdf(h, q, cid):
+    _cu, _rows, fname, data = statement_pdf(cid)
+    send_file(h, data, fname, inline=q.get("inline", [""])[0] == "1")
+
+
+def api_statement_share(h, q, cid):
+    with DB() as c:
+        cu, rows = load_statement(c, cid)
+    s = get_settings()
+    L = SHARE_TEXT[doc_lang(s)]
+    company = s.get("company_name") or ""
+    name = (cu.get("name") or "").strip()
+    info = (s.get("payment_info") or "").strip()
+    v = {"company": company, "date": doc_date(s, today()), "n": len(rows),
+         "bal": money(sum(r["balance"] for r in rows), s.get("currency_symbol") or s.get("currency") or ""),
+         "hi": L["hi"].format(name=name) if name else L["hi0"], "bye": L["bye"].format(company=company),
+         "how": L["how"].format(info=info) if info else ""}
+    subject, body = (t.format(**v) for t in L["statement"])
+    phone = wa_phone(cu.get("phone"), s.get("currency") or "MYR")
+    enc = urllib.parse.quote(body)
+    return {"kind": "statement", "subject": subject, "message": body, "phone": phone, "phone_raw": cu.get("phone") or "",
+            "email": cu.get("email") or "", "whatsapp_url": f"https://wa.me/{phone}?text={enc}" if phone else f"https://wa.me/?text={enc}",
+            "smtp_ready": smtp_ready(s), "pdf_name": statement_spec(cu, rows, s)["file_title"] + ".pdf"}
+
+
+def api_statement_email(h, q, cid):
+    b = h.body()
+    _cu, _rows, fname, data = statement_pdf(cid)
+    send_email(get_settings(), b.get("to"), b.get("subject"), b.get("body"), (fname, data))
     return {"ok": True}
 
 
@@ -1451,6 +1571,7 @@ def api_settings_get(h, q):
     out["version"] = APP_VERSION
     out["can_self_update"] = FROZEN and os.name == "nt"
     out["can_shortcut"] = can_make_shortcut()
+    out["can_clip"] = os.name == "nt"
     out["releases_page"] = RELEASES_PAGE
     out["native"] = bool(STATE.get("window"))
     out["tray"] = bool(STATE.get("tray"))
@@ -1483,6 +1604,50 @@ def api_password(h, q):
         sessions().add(tok)
         headers["Set-Cookie"] = session_cookie(tok)
     h.send_json({"ok": True, "has_password": bool(new)}, headers=headers)
+
+
+# WhatsApp links can carry text only, never a file. So for WhatsApp the PDF is saved in the data folder and put on the
+# Windows clipboard as a file: in the chat, Ctrl+V attaches it (WhatsApp Desktop and WhatsApp Web both accept it).
+CLIP_DIR_NAME = "sent-pdfs"
+
+
+def copy_file_to_clipboard(path):
+    lit = path.replace("'", "''")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", f"Set-Clipboard -LiteralPath '{lit}'"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20, creationflags=0x08000000)
+    if r.returncode != 0:
+        raise ApiError("Could not copy the PDF. Save the PDF and attach it in the chat instead.", 500)
+
+
+def api_clip_file(h, q):
+    import base64
+    if os.name != "nt":
+        raise ApiError("Copying the PDF works in the Windows app only.")
+    b = h.body()
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", str(b.get("name") or "document.pdf")).strip(" .") or "document.pdf"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    try:
+        data = base64.b64decode(str(b.get("data") or ""), validate=True)
+    except ValueError:
+        raise ApiError("Invalid request.")
+    if data[:5] != b"%PDF-":
+        raise ApiError("Invalid request.")
+    folder = os.path.join(DATA_DIR, CLIP_DIR_NAME)
+    os.makedirs(folder, exist_ok=True)
+    cutoff = time.time() - 14 * 86400  # keep two weeks, so a paste still works later
+    for f in os.listdir(folder):
+        fp = os.path.join(folder, f)
+        try:
+            if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+                os.remove(fp)
+        except OSError:
+            pass
+    path = os.path.join(folder, name)
+    with open(path, "wb") as f:
+        f.write(data)
+    copy_file_to_clipboard(path)
+    return {"ok": True, "path": path}
 
 
 # Feedback: where "Feedback" in the app sends people. GitHub works for everyone; fill these in to also offer WhatsApp / e-mail.
@@ -1783,6 +1948,12 @@ SHARE_TEXT = {
     "en": {
         "hi": "Hi {name},", "hi0": "Hi,", "how": "\n\nPayment details:\n{info}", "bye": "\n\nThank you,\n{company}",
         "invoice": ("Invoice {no} from {company}", "{hi}\n\nPlease find attached invoice {no} for {total}, due {due}.{how}{bye}"),
+        "due_soon": ("Reminder: invoice {no} is due {due}", "{hi}\n\nA friendly reminder that invoice {no} for {bal} is due on {due}. "
+                     "If you have already paid, thank you, and please send us the payment slip.{how}{bye}"),
+        "quote_follow": ("Quotation {no} - following up", "{hi}\n\nJust following up on quotation {no} for {total}. It is valid until {valid}.\n\n"
+                         "Let us know if you would like to go ahead, or if you have any questions.{bye}"),
+        "statement": ("Statement of account from {company}", "{hi}\n\nAttached is your statement of account as of {date}. "
+                      "Total outstanding: {bal} ({n} invoice(s)).{how}{bye}"),
         "overdue": ("Reminder: invoice {no} is overdue", "{hi}\n\nA friendly reminder that invoice {no} for {bal} was due on {due}. "
                     "If you have already paid, please ignore this message and send us the payment slip.{how}{bye}"),
         "partial": ("Invoice {no} - balance {bal}", "{hi}\n\nThank you for your payment so far. The balance for invoice {no} is {bal}, due {due}.{how}{bye}"),
@@ -1794,6 +1965,12 @@ SHARE_TEXT = {
     "ms": {
         "hi": "Hai {name},", "hi0": "Hai,", "how": "\n\nButiran pembayaran:\n{info}", "bye": "\n\nTerima kasih,\n{company}",
         "invoice": ("Invois {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan invois {no} berjumlah {total}, perlu dibayar sebelum {due}.{how}{bye}"),
+        "due_soon": ("Peringatan: invois {no} perlu dibayar pada {due}", "{hi}\n\nIni peringatan mesra bahawa invois {no} berjumlah {bal} perlu dibayar pada {due}. "
+                     "Jika anda sudah membuat bayaran, terima kasih, dan sila kongsikan slip bayaran dengan kami.{how}{bye}"),
+        "quote_follow": ("Sebut harga {no} - susulan", "{hi}\n\nSaya ingin bertanya tentang sebut harga {no} berjumlah {total}. Ia sah sehingga {valid}.\n\n"
+                         "Beritahu kami jika anda ingin teruskan, atau jika ada sebarang soalan.{bye}"),
+        "statement": ("Penyata akaun daripada {company}", "{hi}\n\nBersama ini dilampirkan penyata akaun anda setakat {date}. "
+                      "Jumlah tertunggak: {bal} ({n} invois).{how}{bye}"),
         "overdue": ("Peringatan: invois {no} telah lewat", "{hi}\n\nIni peringatan mesra bahawa invois {no} berjumlah {bal} telah tamat tempoh pada {due}. "
                     "Jika anda sudah membuat bayaran, sila abaikan mesej ini dan kongsikan slip bayaran dengan kami.{how}{bye}"),
         "partial": ("Invois {no} - baki {bal}", "{hi}\n\nTerima kasih atas bayaran anda setakat ini. Baki untuk invois {no} ialah {bal}, perlu dibayar sebelum {due}.{how}{bye}"),
@@ -1805,6 +1982,9 @@ SHARE_TEXT = {
     "zh": {
         "hi": "{name} 您好，", "hi0": "您好，", "how": "\n\n付款方式：\n{info}", "bye": "\n\n谢谢！\n{company}",
         "invoice": ("{company} 发票 {no}", "{hi}\n\n附上发票 {no}，金额 {total}，请于 {due} 前付款。{how}{bye}"),
+        "due_soon": ("提醒：发票 {no} 将于 {due} 到期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）将于 {due} 到期。如您已付款，谢谢，请将付款凭证发给我们。{how}{bye}"),
+        "quote_follow": ("报价单 {no} 跟进", "{hi}\n\n想跟进一下报价单 {no}（{total}），有效期至 {valid}。\n\n如果没问题可以开始，或有任何疑问，随时告诉我们。{bye}"),
+        "statement": ("{company} 对账单", "{hi}\n\n附上截至 {date} 的对账单，未付总额 {bal}（共 {n} 张发票）。{how}{bye}"),
         "overdue": ("提醒：发票 {no} 已逾期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）已于 {due} 到期。如您已付款，请忽略此信息，并将付款凭证发给我们。{how}{bye}"),
         "partial": ("发票 {no} 余额 {bal}", "{hi}\n\n感谢您的付款。发票 {no} 尚余 {bal}，请于 {due} 前付清。{how}{bye}"),
         "receipt": ("{company} 收据 {rno}", "{hi}\n\n谢谢！我们已于 {date} 收到您为发票 {no} 支付的 {amt}。\n\n附上收据 {rno}，请妥善保存。{bye}"),
@@ -1813,7 +1993,7 @@ SHARE_TEXT = {
 }
 
 
-def share_texts(inv, s, pay=None):
+def share_texts(inv, s, pay=None, remind=False):
     sym = s.get("currency_symbol") or s.get("currency") or ""
     L = SHARE_TEXT[doc_lang(s)]
     company = s.get("company_name") or ""
@@ -1831,13 +2011,15 @@ def share_texts(inv, s, pay=None):
         info = (invoice_payment_info(inv, s) or "").strip()
         v["how"] = L["how"].format(info=info) if info else ""
         key = {"overdue": "overdue", "partial": "partial"}.get(st, "invoice")
+        if remind and key == "invoice" and st == "sent":
+            key = "due_soon"
         kind = "invoice" if key == "invoice" else "reminder"
     subject, body = L[key]
     return kind, subject.format(**v), body.format(**v)
 
 
-def share_payload(inv, s, pay=None):
-    kind, subject, body = share_texts(inv, s, pay)
+def share_payload(inv, s, pay=None, remind=False):
+    kind, subject, body = share_texts(inv, s, pay, remind)
     phone = wa_phone(inv["contact"]["phone"], s.get("currency") or "MYR")
     q = urllib.parse.quote(body)
     return {
@@ -1852,7 +2034,7 @@ def share_payload(inv, s, pay=None):
 def api_invoice_share(h, q, iid):
     with DB() as c:
         inv = load_invoice(c, int(iid))
-    return share_payload(inv, get_settings())
+    return share_payload(inv, get_settings(), remind=q.get("remind", [""])[0] == "1")
 
 
 def api_receipt_share(h, q, pid):
@@ -2218,6 +2400,10 @@ ROUTES = [
     ("POST", r"/api/quotes/(\d+)/shared", api_quote_mark_shared),
     ("POST", r"/api/quotes/(\d+)/email", api_quote_email),
     ("GET", r"/api/feedback", api_feedback),
+    ("POST", r"/api/clip-file", api_clip_file),
+    ("GET", r"/api/customers/(\d+)/statement", api_statement_pdf),
+    ("GET", r"/api/customers/(\d+)/statement/share", api_statement_share),
+    ("POST", r"/api/customers/(\d+)/statement/email", api_statement_email),
 ]
 
 
@@ -2319,6 +2505,9 @@ def _rgb(hex_color, default=(3, 94, 87)):
 DOC_TEXT = {
     "ms": {
         "QUOTATION": "SEBUT HARGA", "Quote to": "Sebut harga kepada", "Valid until": "Sah sehingga",
+        "STATEMENT": "PENYATA AKAUN", "Statement": "Penyata akaun", "Statement for": "Penyata untuk", "Unpaid invoices": "Invois belum dibayar",
+        "Total outstanding": "Jumlah tertunggak", "Overdue": "Lewat bayar", "Balance": "Baki",
+        "soa_note": "Sila jelaskan baki tertunggak. Jika anda sudah membuat bayaran, terima kasih, dan sila abaikan penyata ini.",
         "INVOICE": "INVOIS", "RECEIPT": "RESIT", "DELIVERY ORDER": "NOTA PENGHANTARAN", "DRAFT": "DRAF", "PAID": "DIBAYAR", "VOID": "BATAL",
         "Bill to": "Bil kepada", "Received from": "Diterima daripada", "Deliver to": "Hantar kepada",
         "Issue date": "Tarikh invois", "Due date": "Tarikh akhir", "Amount due": "Jumlah perlu dibayar", "Payment date": "Tarikh bayaran",
@@ -2335,6 +2524,9 @@ DOC_TEXT = {
     },
     "zh": {
         "QUOTATION": "报价单", "Quote to": "客户", "Valid until": "有效期至",
+        "STATEMENT": "对账单", "Statement": "对账单", "Statement for": "客户", "Unpaid invoices": "未付发票",
+        "Total outstanding": "未付总额", "Overdue": "已逾期", "Balance": "余额",
+        "soa_note": "请尽快付清未付余额。如您已付款，谢谢，请忽略此对账单。",
         "INVOICE": "发票", "RECEIPT": "收据", "DELIVERY ORDER": "送货单", "DRAFT": "草稿", "PAID": "已付款", "VOID": "作废",
         "Bill to": "客户", "Received from": "付款人", "Deliver to": "收货人",
         "Issue date": "开具日期", "Due date": "到期日", "Amount due": "应付金额", "Payment date": "付款日期",
@@ -2352,7 +2544,8 @@ DOC_TEXT = {
 }
 DOC_DEFAULTS = {"receipt_thanks": "We have received your payment. Please keep this receipt for your records.",
                 "do_note": "Please check the goods on delivery. Sign and return one copy to us.",
-                "sig_line": "Name, signature & company stamp", "pay_for": "Payment for invoice {n}"}
+                "sig_line": "Name, signature & company stamp", "pay_for": "Payment for invoice {n}",
+                "soa_note": "Please settle the outstanding balance. If you have already paid, thank you, and please ignore this statement."}
 MONTHS_MS = "Jan Feb Mac Apr Mei Jun Jul Ogo Sep Okt Nov Dis".split()
 
 
@@ -3213,6 +3406,7 @@ def smoke_test(win, out):
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
         res["pdfs"] = smoke_pdfs()
         res["companies"] = smoke_companies()
+        res["clip_check_info"] = STATE.get("clip_check")  # for information only
         res["tray"] = bool(STATE.get("tray_ok"))
         if res["tray"]:  # the close button must hide the window, not quit
             res["close_hides"] = on_window_closing() is False and STATE.get("window") is not None
@@ -3264,8 +3458,22 @@ def smoke_pdfs():
         call("PUT", "/api/settings", {"doc_lang": lang})
         data = call("GET", f"/api/quotes/{qt['id']}/pdf", raw=True)
         out[f"quotation_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    for lang in ("en", "zh"):
+        call("PUT", "/api/settings", {"doc_lang": lang})
+        data = call("GET", f"/api/customers/{cu['id']}/statement", raw=True)
+        out[f"statement_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
     conv = call("POST", f"/api/quotes/{qt['id']}/convert")
     made = call("GET", f"/api/invoices/{conv['id']}")
+    if os.name == "nt":
+        try:
+            data = call("GET", f"/api/quotes/{qt['id']}/pdf", raw=True)
+            import base64
+            res = call("POST", "/api/clip-file", {"name": "smoke clip.pdf", "data": base64.b64encode(data).decode()})
+            chk = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-Clipboard -Format FileDropList) -join ';'"],
+                                 capture_output=True, text=True, timeout=20, creationflags=0x08000000)
+            STATE["clip_check"] = {"path": res.get("path"), "clipboard": chk.stdout.strip()}
+        except Exception as e:  # noqa
+            STATE["clip_check"] = {"error": repr(e)}
     out["quotation_to_invoice"] = (made["total"] == qt["total"] == 7500 and len(made["items"]) == 1 and made["status"] == "draft"
                                    and call("GET", f"/api/quotes/{qt['id']}")["display_status"] == "invoiced")
     call("PUT", "/api/settings", {"doc_lang": "en"})
@@ -3666,6 +3874,9 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .progress span{display:block;height:100%;background:var(--green);border-radius:99px}
 .pay{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid var(--line-2);gap:8px}
 .pay .pm{font-size:12px;color:var(--muted)}
+.todo{cursor:pointer;border-radius:10px;margin:0 -8px;padding:10px 8px}.todo:hover{background:var(--line-2)}
+.todo .tn{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.todo .btn{flex-shrink:0}
+.todo .why.overdue{color:var(--red);font-weight:600}.todo .why.due,.todo .why.quote{color:var(--amber);font-weight:600}
 .menu-wrap{position:relative}
 .menu{position:absolute;right:0;top:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-lg);padding:6px;min-width:210px;z-index:30;display:none}
 .menu.open{display:block;animation:pop .14s ease-out}
@@ -3809,6 +4020,9 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .steps2 .st+.st{border-top:1px solid var(--line-2)}
 .steps2 .st i{width:26px;height:26px;border-radius:50%;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-style:normal;font-weight:700;font-size:12.5px;flex-shrink:0}
 .steps2 .st div{flex:1;min-width:0}
+.steps2 .st.now{background:var(--accent-softer);box-shadow:inset 3px 0 0 var(--accent)}
+.steps2 .st.now i{background:var(--accent);color:#fff}
+kbd{display:inline-block;font:600 11.5px/1 inherit;padding:3px 6px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;background:var(--panel);color:var(--ink)}
 .steps2 .st b{display:block;font-size:13.5px}
 .steps2 .st span{display:block;color:var(--muted);font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
 .em-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;font-size:13px}
@@ -4165,14 +4379,30 @@ async function pgDashboard(){
      <div class="card"><div class="card-h"><h3>Last 6 months</h3><div class="legend"><span><i style="background:color-mix(in srgb,var(--accent) 22%,#fff)"></i>Invoiced</span><span><i style="background:var(--accent)"></i>Received</span></div></div>
        <div class="card-b"><div class="chart">${d.monthly.map(m=>`<div class="bar-col"><div class="bars">
          <span class="a" style="height:${m.invoiced/max*100}%" title="Invoiced ${money(m.invoiced)}"></span><span class="b" style="height:${m.received/max*100}%" title="Received ${money(m.received)}"></span></div><small>${m.label}</small></div>`).join('')}</div></div></div>
-     <div class="card"><div class="card-h"><h3>Needs attention</h3><a class="btn sm ghost" href="#/invoices?f=overdue">View all</a></div><div class="card-b" style="padding-top:8px">
-       ${d.attention.length?d.attention.map(i=>`<a class="pay" href="#/invoices/${i.id}" style="display:flex"><div><div style="font-weight:600">${esc(i.customer_name)}</div><div class="pm">${esc(i.number)} · ${daysBetween(i.due_date,today())} days overdue</div></div><b style="color:var(--red)">${money(i.balance)}</b></a>`).join('')
-       :`<div class="empty" style="padding:30px 10px"><div class="ill" style="background:var(--green-soft);color:var(--green)">${ic('check',26)}</div><h3>All caught up</h3><p style="margin:0">No overdue invoices right now.</p></div>`}
+     <div class="card"><div class="card-h"><h3>To do today</h3>${d.todo.count?`<span class="chip s-partial">${d.todo.count}</span>`:''}</div><div class="card-b" style="padding-top:8px">
+       ${d.todo.items.length?d.todo.items.map((t,i)=>`<div class="pay todo" data-go="${t.kind==='quote'?'#/quotes/':'#/invoices/'}${t.id}">
+         <div style="min-width:0"><div class="tn">${esc(t.customer_name)}</div><div class="pm"><span>${esc(t.number)}</span> · <span class="why ${t.reason}">${todoWhy(t)}</span> · <span>${money(t.amount)}</span></div></div>
+         <button class="btn sm ${t.reason==='overdue'?'primary':''}" data-todo="${i}">${ic('send',13)} ${t.reason==='draft'?'Send':t.reason==='quote'?'Follow up':'Remind'}</button></div>`).join('')
+         +(d.todo.count>d.todo.items.length?`<a class="btn sm ghost" href="#/invoices?f=unpaid" style="margin-top:8px">View all ${ic('right',14)}</a>`:'')
+       :`<div class="empty" style="padding:30px 10px"><div class="ill" style="background:var(--green-soft);color:var(--green)">${ic('check',26)}</div><h3>All caught up</h3><p style="margin:0">Nothing to chase today. Nice!</p></div>`}
      </div></div>
    </div>
    <div class="card" style="margin-top:16px"><div class="card-h" style="padding-bottom:14px"><h3>Recent invoices</h3><a class="btn sm ghost" href="#/invoices">View all ${ic('right',14)}</a></div>
      ${d.recent.length?invTable(d.recent):emptyState('file','No invoices yet','Your latest invoices will show up here.')}</div>`}`);
   bindRows();bindGuide(d.guide,d.recent);
+  $$('[data-todo]').forEach(b=>b.onclick=e=>{e.stopPropagation();const t=d.todo.items[+b.dataset.todo];
+    if(t.kind==='quote')sendModal({title:'Follow up on '+t.number,share:`/api/quotes/${t.id}/share?remind=1`,pdf:`/api/quotes/${t.id}/pdf`,email:`/api/quotes/${t.id}/email`,after:async()=>{}});
+    else sendModal({title:t.reason==='draft'?'Send invoice '+t.number:'Send a reminder',share:`/api/invoices/${t.id}/share${t.reason==='draft'?'':'?remind=1'}`,
+      pdf:`/api/invoices/${t.id}/pdf`,email:`/api/invoices/${t.id}/email`,after:async()=>{if(t.reason==='draft'){await api('POST',`/api/invoices/${t.id}/shared`);toast('Marked as sent')}}});
+  });
+}
+// Why an item is on the "To do today" list
+function todoWhy(t){
+  const n=t.days;
+  if(t.reason==='overdue')return n===1?'1 day overdue':`${n} days overdue`;
+  if(t.reason==='due')return n===0?'Due today':n===1?'Due tomorrow':`Due in ${n} days`;
+  if(t.reason==='quote')return n===0?'Quotation expires today':n===1?'Quotation expires tomorrow':`Quotation expires in ${n} days`;
+  return 'Draft, not sent yet';
 }
 
 /* ------------------------------------------------------------------ get-started checklist */
@@ -4493,10 +4723,15 @@ async function sendModal({title,share,pdf,email,after}){
   let tab='wa';
   const el=modal({title,wide:1,ok:'Done',cancel:'',body:`<div class="tabs send-tabs" id="sTabs"><button data-t="wa" class="on">${ic('chat',15)} WhatsApp</button><button data-t="em">${ic('mail',15)} E-mail</button></div>
     <div id="tWa" class="send-pane">
-      <div class="steps2">
+      ${S.can_clip?`<div class="steps2">
+        <div class="st"><i>1</i><div><b>Open WhatsApp</b><span>The message is filled in and ${esc(sh.pdf_name)} is copied for you.</span></div><button class="btn sm primary" id="sWa">${ic('chat',14)} Open WhatsApp</button></div>
+        <div class="st" id="sPaste"><i>2</i><div><b>In the chat, press <kbd>Ctrl</kbd> + <kbd>V</kbd></b><span>The PDF is attached. Then press Enter to send.</span></div></div>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:-4px">Ctrl+V did not work? <a href="#" id="sPdf" style="color:var(--accent);font-weight:600">Save the PDF</a> and drag it into the chat.</div>`
+      :`<div class="steps2">
         <div class="st"><i>1</i><div><b>Save the PDF</b><span>${esc(sh.pdf_name)}</span></div><button class="btn sm" id="sPdf">${ic('download',14)} Save PDF</button></div>
         <div class="st"><i>2</i><div><b>Open WhatsApp with the message</b><span>Then attach the PDF in the chat (drag it in, or tap the paperclip).</span></div><button class="btn sm primary" id="sWa">${ic('chat',14)} Open WhatsApp</button></div>
-      </div>
+      </div>`}
       <div class="row c2" style="grid-template-columns:220px 1fr">${field('WhatsApp number','wa_phone',sh.phone_raw,{ph:'e.g. 012-345 6789',hint:sh.phone?'':'Empty = choose the chat in WhatsApp'})}<div></div></div>
       ${field('Message','wa_msg',sh.message,{type:'textarea',attrs:'rows="8"'})}
     </div>
@@ -4513,10 +4748,22 @@ async function sendModal({title,share,pdf,email,after}){
   const done=async()=>{if(acted)return;acted=true;try{after&&await after()}catch(e){fail(e)}};
   const sp2=$('#sPdf2',el);if(sp2)sp2.onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
   $$('#sTabs button',el).forEach(b=>b.onclick=()=>{tab=b.dataset.t;$$('#sTabs button',el).forEach(x=>x.classList.toggle('on',x===b));$('#tWa',el).hidden=tab!=='wa';$('#tEm',el).hidden=tab!=='em'});
-  $('#sPdf',el).onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
-  $('#sWa',el).onclick=async()=>{
-    const ph=waPhone($('[name=wa_phone]',el).value),msg=$('[name=wa_msg]',el).value;
-    try{await api('POST','/api/open-url',{url:`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`});toast('WhatsApp is opening…');done()}catch(e){fail(e)}
+  $('#sPdf',el).onclick=e=>{e.preventDefault();savePdf(pdf,sh.pdf_name,S.can_clip?null:e.currentTarget)};
+  $('#sWa',el).onclick=async e=>{
+    const b=e.currentTarget,o=b.innerHTML,ph=waPhone($('[name=wa_phone]',el).value),msg=$('[name=wa_msg]',el).value;
+    b.disabled=true;b.innerHTML='<span class="spin"></span> '+T('Opening…');
+    try{
+      let copied=false;
+      if(S.can_clip){  // copy the PDF first, so it is ready to paste when the chat opens
+        try{const r=await fetch(pdf);const blob=await r.blob();if(!r.ok||blob.type!=='application/pdf')throw new Error();
+          const b64=await new Promise((res,rej)=>{const fr=new FileReader();fr.onload=()=>res(String(fr.result).split(',')[1]||'');fr.onerror=rej;fr.readAsDataURL(blob)});
+          await api('POST','/api/clip-file',{name:sh.pdf_name,data:b64});copied=true}
+        catch(err){toast('Could not copy the PDF. Save the PDF and drag it into the chat.')}
+      }
+      await api('POST','/api/open-url',{url:`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`});
+      if(copied){const sp=$('#sPaste',el);sp.classList.add('now');toast('PDF copied — press Ctrl+V in the WhatsApp chat')}else toast('WhatsApp is opening…');
+      done()
+    }catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}
   };
   const se=$('#sEm',el);if(se)se.onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
     try{await api('POST',email,{to:$('[name=em_to]',el).value,subject:$('[name=em_sub]',el).value,body:$('[name=em_body]',el).value});toast('E-mail sent');el.remove();acted=false;done()}
@@ -4674,14 +4921,16 @@ async function pgCustomers(){
     const ql=q.toLowerCase();const rows=list.filter(c=>!ql||[c.name,c.company,c.email,c.phone].join(' ').toLowerCase().includes(ql));
     $('#list').innerHTML=!list.length?emptyState('users','No customers yet','Add the people and businesses you bill. Their details are filled in automatically on each invoice.',`<button class="btn primary" id="addC2">${ic('plus',16)} Add your first customer</button>`)
      :!rows.length?emptyState('search','Nothing found','Try another search term.'):
-     `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:150px"></th></tr></thead><tbody>
+     `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:250px"></th></tr></thead><tbody>
      ${rows.map(c=>`<tr><td><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
        <div><div class="strong">${esc(c.name)}</div><div class="muted" style="font-size:12.5px">${esc(c.company||'')}</div></div></div></td>
        <td><div>${esc(c.email||'—')}</div><div class="muted" style="font-size:12.5px">${esc(c.phone||'')}</div></td>
        <td class="r">${c.invoice_count}</td><td class="r strong" style="${c.outstanding?'color:var(--amber)':''}">${money(c.outstanding)}</td>
-       <td class="r"><a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
+       <td class="r" style="white-space:nowrap">${c.outstanding?`<button class="btn sm" data-soa="${c.id}" title="Send this customer a list of their unpaid invoices">${ic('send',13)} Statement</button>`:''}<a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
     const a2=$('#addC2');if(a2)a2.onclick=()=>customerModal(null,()=>route());
     $$('[data-edit]').forEach(b=>b.onclick=()=>customerModal(list.find(c=>c.id==b.dataset.edit),()=>route()));
+    $$('[data-soa]').forEach(b=>b.onclick=()=>{const c=list.find(c=>c.id==b.dataset.soa);
+      sendModal({title:'Statement for '+c.name,share:`/api/customers/${c.id}/statement/share`,pdf:`/api/customers/${c.id}/statement`,email:`/api/customers/${c.id}/statement/email`})});
     $$('[data-del]').forEach(b=>b.onclick=async()=>{const c=list.find(c=>c.id==b.dataset.del);
       if(!await confirmBox('Delete customer?',`${esc(c.name)} will be removed permanently.`))return;
       try{await api('DELETE','/api/customers/'+c.id);toast('Customer deleted');route()}catch(e){fail(e)}});
@@ -6316,6 +6565,16 @@ TRX.zh.push([/^Turned into invoice (.+)$/,"已转成发票 $1"],[/^Expired on (.
   [/^Send quotation (.+)$/,"发送报价单 $1"],[/^Quotation number (.+) is already used\.$/,"报价单号 $1 已被使用。"],
   [/^This customer has (\d+) quotation\(s\)\. Delete those quotations first\.$/,"这位客户有 $1 张报价单，请先删除这些报价单。"],
   [/^(.+) will be permanently deleted\. This cannot be undone\.( Its invoice stays\.)?$/,(m,a,b)=>`${a} 将被永久删除，无法恢复。${b?'它的发票会保留。':''}`]);
+Object.assign(TR.ms,{"To do today": "Perlu dibuat hari ini", "Nothing to chase today. Nice!": "Tiada yang perlu dikejar hari ini. Bagus!", "Remind": "Ingatkan", "Follow up": "Susulan", "1 day overdue": "Lewat 1 hari", "Due today": "Perlu dibayar hari ini", "Due tomorrow": "Perlu dibayar esok", "Quotation expires today": "Sebut harga tamat hari ini", "Quotation expires tomorrow": "Sebut harga tamat esok", "Draft, not sent yet": "Draf, belum dihantar", "Send a reminder": "Hantar peringatan", "Statement": "Penyata", "Send this customer a list of their unpaid invoices": "Hantar senarai invois belum dibayar kepada pelanggan ini", "This customer has no unpaid invoices.": "Pelanggan ini tiada invois belum dibayar.", "Customer not found.": "Pelanggan tidak dijumpai."});
+Object.assign(TR.zh,{"To do today": "今天要做的事", "Nothing to chase today. Nice!": "今天没有要追的账，很好！", "Remind": "提醒", "Follow up": "跟进", "1 day overdue": "逾期 1 天", "Due today": "今天到期", "Due tomorrow": "明天到期", "Quotation expires today": "报价单今天过期", "Quotation expires tomorrow": "报价单明天过期", "Draft, not sent yet": "草稿，还没发送", "Send a reminder": "发送提醒", "Statement": "对账单", "Send this customer a list of their unpaid invoices": "把这位客户所有未付的发票整理成一张对账单发给他", "This customer has no unpaid invoices.": "这位客户没有未付的发票。", "Customer not found.": "找不到这位客户。"});
+TRX.ms.push([/^Due in (\d+) days$/,"Perlu dibayar dalam $1 hari"],[/^Quotation expires in (\d+) days$/,"Sebut harga tamat dalam $1 hari"],
+  [/^Follow up on (.+)$/,"Susulan $1"],[/^Statement for (.+)$/,"Penyata untuk $1"]);
+TRX.zh.push([/^Due in (\d+) days$/,"$1 天后到期"],[/^Quotation expires in (\d+) days$/,"报价单 $1 天后过期"],
+  [/^Follow up on (.+)$/,"跟进 $1"],[/^Statement for (.+)$/,"$1 的对账单"]);
+Object.assign(TR.ms,{"Opening…": "Sedang dibuka…", "Open WhatsApp": "Buka WhatsApp", "The PDF is attached. Then press Enter to send.": "PDF dilampirkan. Kemudian tekan Enter untuk hantar.", "Ctrl+V did not work?": "Ctrl+V tidak berfungsi?", "Save the PDF": "Simpan PDF", "and drag it into the chat.": "dan seret ke dalam sembang.", "In the chat, press": "Dalam sembang, tekan", "Could not copy the PDF. Save the PDF and drag it into the chat.": "PDF tidak dapat disalin. Simpan PDF dan seret ke dalam sembang.", "PDF copied — press Ctrl+V in the WhatsApp chat": "PDF disalin — tekan Ctrl+V dalam sembang WhatsApp", "Could not copy the PDF. Save the PDF and attach it in the chat instead.": "PDF tidak dapat disalin. Simpan PDF dan lampirkan dalam sembang.", "Copying the PDF works in the Windows app only.": "Menyalin PDF hanya berfungsi dalam aplikasi Windows."});
+Object.assign(TR.zh,{"Opening…": "正在打开…", "Open WhatsApp": "打开 WhatsApp", "The PDF is attached. Then press Enter to send.": "PDF 就附上了，再按 Enter 发送。", "Ctrl+V did not work?": "Ctrl+V 没反应？", "Save the PDF": "保存 PDF", "and drag it into the chat.": "，再拖进聊天窗口。", "In the chat, press": "在聊天窗口按", "Could not copy the PDF. Save the PDF and drag it into the chat.": "无法复制 PDF。请保存 PDF，再拖进聊天窗口。", "PDF copied — press Ctrl+V in the WhatsApp chat": "PDF 已复制——在 WhatsApp 聊天窗口按 Ctrl+V", "Could not copy the PDF. Save the PDF and attach it in the chat instead.": "无法复制 PDF。请保存 PDF，再在聊天里附上。", "Copying the PDF works in the Windows app only.": "只有 Windows 版可以复制 PDF。"});
+TRX.ms.push([/^The message is filled in and (.+) is copied for you\.$/,"Mesej sudah diisi dan $1 sudah disalin untuk anda."]);
+TRX.zh.push([/^The message is filled in and (.+) is copied for you\.$/,"信息已填好，$1 也已经帮你复制好。"]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],
