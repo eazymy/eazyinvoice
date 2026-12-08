@@ -1,26 +1,24 @@
-"""Draw the Eazy Invoice logo (same shapes as eazy-invoice-logo.svg) into a transparent multi-size .ico and .png."""
+"""Draw the Eazy Invoice logo (same shapes as eazy-invoice-logo.svg) into a multi-size .ico and .png."""
 import os
 import sys
 
 from PIL import Image, ImageDraw
 
-TEAL = (3, 94, 87, 255)
-CLEAR = (0, 0, 0, 0)
 SS = 2048  # supersampled canvas (the SVG uses a 100 x 100 box), scaled down for smooth edges
 
-# "E" whose top bar is a page with a folded corner (coordinates from the SVG viewBox 0 0 100 100)
-E_SHAPE = [(18, 10), (64, 10), (82, 28), (82, 30), (40, 30), (40, 42), (72, 42), (72, 58), (40, 58),
-           (40, 70), (82, 70), (82, 90), (18, 90)]
-FOLD = [(61.5, 14.5), (73.5, 26.5), (61.5, 26.5)]  # cut-out that makes the folded corner
 
-
-def render():
-    k = SS / 100
+def render(ss=SS):
+    """Teal rounded square, white "EZ" whose top bar ends in a mint folded corner (SVG viewBox 0 0 100 100)."""
+    k = ss / 100
     tf = lambda pts: [(x * k, y * k) for x, y in pts]
-    img = Image.new("RGBA", (SS, SS), CLEAR)
+    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.polygon(tf(E_SHAPE), fill=TEAL)
-    d.polygon(tf(FOLD), fill=CLEAR)
+    d.rounded_rectangle([0, 0, ss - 1, ss - 1], radius=31 * k, fill=(2, 90, 93, 255))
+    d.polygon(tf([(24, 26), (73.6, 26), (73.6, 34.3), (81.8, 34.3), (63, 62.9), (82, 62.9), (82, 72.1), (46.4, 72.1),
+                  (70, 34.3), (26.6, 34.3), (26.6, 44.5), (47.5, 44.5), (47.5, 52.5), (26.6, 52.5), (26.6, 62.9),
+                  (48.4, 62.9), (43.1, 72.1), (24, 72.1), (18, 66.1), (18, 32)]), fill=(255, 255, 255, 255))
+    d.rounded_rectangle([18 * k, 26 * k, 26.6 * k, 72.1 * k], radius=6 * k, fill=(255, 255, 255, 255))  # round E corners
+    d.polygon(tf([(73.6, 26), (81.8, 34.3), (73.6, 34.3)]), fill=(111, 236, 176, 255))  # folded corner
     return img
 
 
