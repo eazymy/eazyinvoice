@@ -36,7 +36,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -1417,10 +1417,7 @@ def api_quote_share(h, q, qid):
          "valid": doc_date(s, qt["valid_until"]), "hi": L["hi"].format(name=name) if name else L["hi0"],
          "bye": L["bye"].format(company=company)}
     subject, body = (t.format(**v) for t in L["quote_follow" if q.get("remind", [""])[0] == "1" and qt["status"] != "draft" else "quote"])
-    phone = wa_phone(qt["contact"]["phone"], s.get("currency") or "MYR")
-    enc = urllib.parse.quote(body)
-    return {"kind": "quote", "subject": subject, "message": body, "phone": phone, "phone_raw": qt["contact"]["phone"],
-            "email": qt["contact"]["email"], "whatsapp_url": f"https://wa.me/{phone}?text={enc}" if phone else f"https://wa.me/?text={enc}",
+    return {"kind": "quote", "subject": subject, "message": body, "email": qt["contact"]["email"],
             "smtp_ready": smtp_ready(s), "pdf_name": pdf_name(qt["number"])}
 
 
@@ -1518,10 +1515,7 @@ def api_statement_share(h, q, cid):
          "hi": L["hi"].format(name=name) if name else L["hi0"], "bye": L["bye"].format(company=company),
          "how": L["how"].format(info=info) if info else ""}
     subject, body = (t.format(**v) for t in L["statement"])
-    phone = wa_phone(cu.get("phone"), s.get("currency") or "MYR")
-    enc = urllib.parse.quote(body)
-    return {"kind": "statement", "subject": subject, "message": body, "phone": phone, "phone_raw": cu.get("phone") or "",
-            "email": cu.get("email") or "", "whatsapp_url": f"https://wa.me/{phone}?text={enc}" if phone else f"https://wa.me/?text={enc}",
+    return {"kind": "statement", "subject": subject, "message": body, "email": cu.get("email") or "",
             "smtp_ready": smtp_ready(s), "pdf_name": statement_spec(cu, rows, s)["file_title"] + ".pdf"}
 
 
@@ -1571,7 +1565,6 @@ def api_settings_get(h, q):
     out["version"] = APP_VERSION
     out["can_self_update"] = FROZEN and os.name == "nt"
     out["can_shortcut"] = can_make_shortcut()
-    out["can_clip"] = os.name == "nt"
     out["releases_page"] = RELEASES_PAGE
     out["native"] = bool(STATE.get("window"))
     out["tray"] = bool(STATE.get("tray"))
@@ -1606,58 +1599,13 @@ def api_password(h, q):
     h.send_json({"ok": True, "has_password": bool(new)}, headers=headers)
 
 
-# WhatsApp links can carry text only, never a file. So for WhatsApp the PDF is saved in the data folder and put on the
-# Windows clipboard as a file: in the chat, Ctrl+V attaches it (WhatsApp Desktop and WhatsApp Web both accept it).
-CLIP_DIR_NAME = "sent-pdfs"
-
-
-def copy_file_to_clipboard(path):
-    lit = path.replace("'", "''")
-    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", f"Set-Clipboard -LiteralPath '{lit}'"],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20, creationflags=0x08000000)
-    if r.returncode != 0:
-        raise ApiError("Could not copy the PDF. Save the PDF and attach it in the chat instead.", 500)
-
-
-def api_clip_file(h, q):
-    import base64
-    if os.name != "nt":
-        raise ApiError("Copying the PDF works in the Windows app only.")
-    b = h.body()
-    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", str(b.get("name") or "document.pdf")).strip(" .") or "document.pdf"
-    if not name.lower().endswith(".pdf"):
-        name += ".pdf"
-    try:
-        data = base64.b64decode(str(b.get("data") or ""), validate=True)
-    except ValueError:
-        raise ApiError("Invalid request.")
-    if data[:5] != b"%PDF-":
-        raise ApiError("Invalid request.")
-    folder = os.path.join(DATA_DIR, CLIP_DIR_NAME)
-    os.makedirs(folder, exist_ok=True)
-    cutoff = time.time() - 14 * 86400  # keep two weeks, so a paste still works later
-    for f in os.listdir(folder):
-        fp = os.path.join(folder, f)
-        try:
-            if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
-                os.remove(fp)
-        except OSError:
-            pass
-    path = os.path.join(folder, name)
-    with open(path, "wb") as f:
-        f.write(data)
-    copy_file_to_clipboard(path)
-    return {"ok": True, "path": path}
-
-
-# Feedback: where "Feedback" in the app sends people. GitHub works for everyone; fill these in to also offer WhatsApp / e-mail.
-FEEDBACK_WHATSAPP = ""  # e.g. "60123456789" (country code, no + or spaces)
+# Feedback: where "Feedback" in the app sends people. GitHub works for everyone; fill this in to also offer e-mail.
 FEEDBACK_EMAIL = ""     # e.g. "hello@example.com"
 
 
 def api_feedback(h, q):
     import platform
-    return {"github": f"https://github.com/{UPDATE_REPO}/issues/new", "whatsapp": FEEDBACK_WHATSAPP, "email": FEEDBACK_EMAIL,
+    return {"github": f"https://github.com/{UPDATE_REPO}/issues/new", "email": FEEDBACK_EMAIL,
             "version": APP_VERSION, "os": f"{platform.system()} {platform.release()}".strip()}
 
 
@@ -1931,19 +1879,9 @@ def api_reports(h, q):
     }
 
 
-# --------------------------------------------------------------------------- sending (WhatsApp / e-mail)
+# --------------------------------------------------------------------------- sending (e-mail)
 
-def wa_phone(raw, currency="MYR"):
-    """Phone number in the international digits-only form wa.me expects. Local Malaysian numbers (012-…) get 60."""
-    d = re.sub(r"\D", "", raw or "")
-    if d.startswith("00"):
-        d = d[2:]
-    elif d.startswith("0") and currency == "MYR":
-        d = "60" + d[1:]
-    return d if len(d) >= 8 else ""
-
-
-# Messages to customers (WhatsApp / e-mail), in the document language. {how} = the payment details block.
+# Messages to customers (e-mail), in the document language. {how} = the payment details block.
 SHARE_TEXT = {
     "en": {
         "hi": "Hi {name},", "hi0": "Hi,", "how": "\n\nPayment details:\n{info}", "bye": "\n\nThank you,\n{company}",
@@ -2020,12 +1958,8 @@ def share_texts(inv, s, pay=None, remind=False):
 
 def share_payload(inv, s, pay=None, remind=False):
     kind, subject, body = share_texts(inv, s, pay, remind)
-    phone = wa_phone(inv["contact"]["phone"], s.get("currency") or "MYR")
-    q = urllib.parse.quote(body)
     return {
-        "kind": kind, "subject": subject, "message": body,
-        "phone": phone, "phone_raw": inv["contact"]["phone"], "email": inv["contact"]["email"],
-        "whatsapp_url": f"https://wa.me/{phone}?text={q}" if phone else f"https://wa.me/?text={q}",
+        "kind": kind, "subject": subject, "message": body, "email": inv["contact"]["email"],
         "smtp_ready": smtp_ready(s),
         "pdf_name": (receipt_spec(inv, pay, s)["file_title"] + ".pdf") if pay else pdf_name(inv["number"]),
     }
@@ -2124,9 +2058,9 @@ def api_email_test(h, q):
 
 
 def api_open_url(h, q):
-    """Open a WhatsApp / mailto link with the system's default handler (WhatsApp Desktop, Outlook, the browser…)."""
+    """Open a mailto link (or the releases / feedback page) with the system's default handler."""
     url = str(h.body().get("url") or "")
-    if not (re.match(r"^(https://wa\.me/|https://api\.whatsapp\.com/|mailto:)", url) or url == RELEASES_PAGE
+    if not (url.startswith("mailto:") or url == RELEASES_PAGE
             or url.startswith(f"https://github.com/{UPDATE_REPO}/issues/new")):
         raise ApiError("This link cannot be opened.")
     if os.name == "nt":
@@ -2400,7 +2334,6 @@ ROUTES = [
     ("POST", r"/api/quotes/(\d+)/shared", api_quote_mark_shared),
     ("POST", r"/api/quotes/(\d+)/email", api_quote_email),
     ("GET", r"/api/feedback", api_feedback),
-    ("POST", r"/api/clip-file", api_clip_file),
     ("GET", r"/api/customers/(\d+)/statement", api_statement_pdf),
     ("GET", r"/api/customers/(\d+)/statement/share", api_statement_share),
     ("POST", r"/api/customers/(\d+)/statement/email", api_statement_email),
@@ -3406,7 +3339,6 @@ def smoke_test(win, out):
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
         res["pdfs"] = smoke_pdfs()
         res["companies"] = smoke_companies()
-        res["clip_check_info"] = STATE.get("clip_check")  # for information only
         res["tray"] = bool(STATE.get("tray_ok"))
         if res["tray"]:  # the close button must hide the window, not quit
             res["close_hides"] = on_window_closing() is False and STATE.get("window") is not None
@@ -3464,16 +3396,6 @@ def smoke_pdfs():
         out[f"statement_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
     conv = call("POST", f"/api/quotes/{qt['id']}/convert")
     made = call("GET", f"/api/invoices/{conv['id']}")
-    if os.name == "nt":
-        try:
-            data = call("GET", f"/api/quotes/{qt['id']}/pdf", raw=True)
-            import base64
-            res = call("POST", "/api/clip-file", {"name": "smoke clip.pdf", "data": base64.b64encode(data).decode()})
-            chk = subprocess.run(["powershell", "-NoProfile", "-Command", "(Get-Clipboard -Format FileDropList) -join ';'"],
-                                 capture_output=True, text=True, timeout=20, creationflags=0x08000000)
-            STATE["clip_check"] = {"path": res.get("path"), "clipboard": chk.stdout.strip()}
-        except Exception as e:  # noqa
-            STATE["clip_check"] = {"error": repr(e)}
     out["quotation_to_invoice"] = (made["total"] == qt["total"] == 7500 and len(made["items"]) == 1 and made["status"] == "draft"
                                    and call("GET", f"/api/quotes/{qt['id']}")["display_status"] == "invoiced")
     call("PUT", "/api/settings", {"doc_lang": "en"})
@@ -4020,9 +3942,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .steps2 .st+.st{border-top:1px solid var(--line-2)}
 .steps2 .st i{width:26px;height:26px;border-radius:50%;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-style:normal;font-weight:700;font-size:12.5px;flex-shrink:0}
 .steps2 .st div{flex:1;min-width:0}
-.steps2 .st.now{background:var(--accent-softer);box-shadow:inset 3px 0 0 var(--accent)}
-.steps2 .st.now i{background:var(--accent);color:#fff}
-kbd{display:inline-block;font:600 11.5px/1 inherit;padding:3px 6px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;background:var(--panel);color:var(--ink)}
+
 .steps2 .st b{display:block;font-size:13.5px}
 .steps2 .st span{display:block;color:var(--muted);font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
 .em-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;font-size:13px}
@@ -4413,7 +4333,7 @@ function guideSteps(g,recent){
     {k:'payment',t:'Tell customers how to pay you',d:'Your bank account or DuitNow ID, printed on each invoice.',b:'Add payment details',act:()=>payInfoModal()},
     {k:'customer',t:'Add your first customer',d:'Save their details once; they fill in automatically after that.',b:'Add customer',act:()=>customerModal(null,()=>route())},
     {k:'invoice',t:'Create your first invoice',d:'Pick the customer, add what you sold. About a minute.',b:'New invoice',act:()=>location.hash='#/invoices/new'},
-    {k:'sent',t:'Send it by WhatsApp or e-mail',d:'Open the invoice and press Send. The PDF is ready in one click.',b:'Send invoice',act:()=>location.hash=anyInv?`#/invoices/${anyInv}?send=1`:'#/invoices/new'},
+    {k:'sent',t:'Send it by e-mail',d:'Open the invoice and press Send. The PDF is ready in one click.',b:'Send invoice',act:()=>location.hash=anyInv?`#/invoices/${anyInv}?send=1`:'#/invoices/new'},
     {k:'paid',t:'Record a payment',d:'Mark it paid when the money comes in. A receipt is created for you.',b:'Record payment',act:()=>location.hash=g.unpaid_id?`#/invoices/${g.unpaid_id}?pay=1`:'#/invoices'},
   ];
 }
@@ -4446,7 +4366,7 @@ function bizModal(){
       S=await api('PUT','/api/settings',f);toast('Business details saved');route()}});
 }
 function payInfoModal(){
-  modal({title:'How customers pay you',ok:'Save',body:`<p class="muted" style="margin:0">Printed on every new invoice and added to WhatsApp / e-mail messages.</p>
+  modal({title:'How customers pay you',ok:'Save',body:`<p class="muted" style="margin:0">Printed on every new invoice and added to e-mail messages.</p>
     ${field('Payment details','payment_info',S.payment_info,{type:'textarea',ph:'Maybank 5123 4567 8901\nMaju Trading Sdn Bhd\nDuitNow: 012-345 6789',attrs:'rows="5"'})}
     <div class="hint muted" style="font-size:12.5px">Tip: bank name, account name and number is enough. You can still change it on each invoice.</div>`,
     onOk:async el=>{const f=formData(el);if(!f.payment_info.trim())throw new Error('Enter your bank or payment details.');
@@ -4604,7 +4524,7 @@ async function pgView(id,qs){
   `<div class="view">
     <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/invoice/${id}?v=${Date.now()}"></iframe></div></div></div>
     <div style="display:flex;flex-direction:column;gap:16px">
-      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by WhatsApp or e-mail — it's marked as sent automatically.</span></div></div>`:''}
+      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by e-mail — it's marked as sent automatically.</span></div></div>`:''}
       <div class="card"><div class="card-b">
         <div class="muted" style="font-size:13px">Balance due</div><div class="big-bal">${money(inv.balance)}</div>
         <div class="muted" style="font-size:12.5px">${st==='overdue'?`<span style="color:var(--red);font-weight:600">${daysBetween(inv.due_date,today())} days overdue</span>`:st==='paid'?'Fully paid — thank you!':inv.status==='void'?'This invoice is void':`Due ${fmtDate(inv.due_date)}`}</div>
@@ -4716,55 +4636,20 @@ async function savePdf(url,fname,btn){
     return true;
   }catch(err){fail(err);return false}finally{if(btn){btn.disabled=false;btn.innerHTML=old}}
 }
-// Same rule as the server: local Malaysian numbers (012…) get the 60 country code.
-const waPhone=v=>{let d=String(v||'').replace(/\D/g,'');if(d.startsWith('00'))d=d.slice(2);else if(d.startsWith('0')&&(S.currency||'MYR')==='MYR')d='60'+d.slice(1);return d.length>=8?d:''};
 async function sendModal({title,share,pdf,email,after}){
   const sh=await api('GET',share);
-  let tab='wa';
-  const el=modal({title,wide:1,ok:'Done',cancel:'',body:`<div class="tabs send-tabs" id="sTabs"><button data-t="wa" class="on">${ic('chat',15)} WhatsApp</button><button data-t="em">${ic('mail',15)} E-mail</button></div>
-    <div id="tWa" class="send-pane">
-      ${S.can_clip?`<div class="steps2">
-        <div class="st"><i>1</i><div><b>Open WhatsApp</b><span>The message is filled in and ${esc(sh.pdf_name)} is copied for you.</span></div><button class="btn sm primary" id="sWa">${ic('chat',14)} Open WhatsApp</button></div>
-        <div class="st" id="sPaste"><i>2</i><div><b>In the chat, press <kbd>Ctrl</kbd> + <kbd>V</kbd></b><span>The PDF is attached. Then press Enter to send.</span></div></div>
-      </div>
-      <div class="muted" style="font-size:12px;margin-top:-4px">Ctrl+V did not work? <a href="#" id="sPdf" style="color:var(--accent);font-weight:600">Save the PDF</a> and drag it into the chat.</div>`
-      :`<div class="steps2">
-        <div class="st"><i>1</i><div><b>Save the PDF</b><span>${esc(sh.pdf_name)}</span></div><button class="btn sm" id="sPdf">${ic('download',14)} Save PDF</button></div>
-        <div class="st"><i>2</i><div><b>Open WhatsApp with the message</b><span>Then attach the PDF in the chat (drag it in, or tap the paperclip).</span></div><button class="btn sm primary" id="sWa">${ic('chat',14)} Open WhatsApp</button></div>
-      </div>`}
-      <div class="row c2" style="grid-template-columns:220px 1fr">${field('WhatsApp number','wa_phone',sh.phone_raw,{ph:'e.g. 012-345 6789',hint:sh.phone?'':'Empty = choose the chat in WhatsApp'})}<div></div></div>
-      ${field('Message','wa_msg',sh.message,{type:'textarea',attrs:'rows="8"'})}
-    </div>
-    <div id="tEm" class="send-pane" hidden>
-      ${field('To','em_to',sh.email,{type:'email',ph:'customer@email.com'})}
-      ${field('Subject','em_sub',sh.subject)}
-      ${field('Message','em_body',sh.message,{type:'textarea',attrs:'rows="8"'})}
-      <div class="em-foot">${sh.smtp_ready?`<span class="muted">${ic('file',14)} ${esc(sh.pdf_name)} is attached automatically.</span><button class="btn primary" id="sEm">${ic('send',15)} Send e-mail</button>`
-        :`<span class="muted">Opens your e-mail app — attach the saved PDF there. <a href="#/settings" id="sSet" style="color:var(--accent);font-weight:600">Send directly with the PDF attached →</a></span>
-          <span style="display:flex;gap:8px;flex-shrink:0"><button class="btn" id="sPdf2">${ic('download',15)} Save PDF</button><button class="btn primary" id="sMail">${ic('mail',15)} Open e-mail app</button></span>`}</div>
-    </div>`,onOk:()=>{}});
+  const el=modal({title,wide:1,ok:'Done',cancel:'',body:`
+    ${field('To','em_to',sh.email,{type:'email',ph:'customer@email.com'})}
+    ${field('Subject','em_sub',sh.subject)}
+    ${field('Message','em_body',sh.message,{type:'textarea',attrs:'rows="9"'})}
+    <div class="em-foot">${sh.smtp_ready?`<span class="muted">${ic('file',14)} ${esc(sh.pdf_name)} is attached automatically.</span>
+        <span style="display:flex;gap:8px;flex-shrink:0"><button class="btn" id="sPdf">${ic('download',15)} Save PDF</button><button class="btn primary" id="sEm">${ic('send',15)} Send e-mail</button></span>`
+      :`<span class="muted">Opens your e-mail app — attach the saved PDF there. <a href="#/settings" id="sSet" style="color:var(--accent);font-weight:600">Send directly with the PDF attached →</a></span>
+        <span style="display:flex;gap:8px;flex-shrink:0"><button class="btn" id="sPdf">${ic('download',15)} Save PDF</button><button class="btn primary" id="sMail">${ic('mail',15)} Open e-mail app</button></span>`}</div>`,onOk:()=>{}});
   $('[data-ok]',el).className='btn';
   let acted=false;
   const done=async()=>{if(acted)return;acted=true;try{after&&await after()}catch(e){fail(e)}};
-  const sp2=$('#sPdf2',el);if(sp2)sp2.onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
-  $$('#sTabs button',el).forEach(b=>b.onclick=()=>{tab=b.dataset.t;$$('#sTabs button',el).forEach(x=>x.classList.toggle('on',x===b));$('#tWa',el).hidden=tab!=='wa';$('#tEm',el).hidden=tab!=='em'});
-  $('#sPdf',el).onclick=e=>{e.preventDefault();savePdf(pdf,sh.pdf_name,S.can_clip?null:e.currentTarget)};
-  $('#sWa',el).onclick=async e=>{
-    const b=e.currentTarget,o=b.innerHTML,ph=waPhone($('[name=wa_phone]',el).value),msg=$('[name=wa_msg]',el).value;
-    b.disabled=true;b.innerHTML='<span class="spin"></span> '+T('Opening…');
-    try{
-      let copied=false;
-      if(S.can_clip){  // copy the PDF first, so it is ready to paste when the chat opens
-        try{const r=await fetch(pdf);const blob=await r.blob();if(!r.ok||blob.type!=='application/pdf')throw new Error();
-          const b64=await new Promise((res,rej)=>{const fr=new FileReader();fr.onload=()=>res(String(fr.result).split(',')[1]||'');fr.onerror=rej;fr.readAsDataURL(blob)});
-          await api('POST','/api/clip-file',{name:sh.pdf_name,data:b64});copied=true}
-        catch(err){toast('Could not copy the PDF. Save the PDF and drag it into the chat.')}
-      }
-      await api('POST','/api/open-url',{url:`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`});
-      if(copied){const sp=$('#sPaste',el);sp.classList.add('now');toast('PDF copied — press Ctrl+V in the WhatsApp chat')}else toast('WhatsApp is opening…');
-      done()
-    }catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}
-  };
+  $('#sPdf',el).onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
   const se=$('#sEm',el);if(se)se.onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
     try{await api('POST',email,{to:$('[name=em_to]',el).value,subject:$('[name=em_sub]',el).value,body:$('[name=em_body]',el).value});toast('E-mail sent');el.remove();acted=false;done()}
     catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
@@ -4825,7 +4710,7 @@ async function pgQuoteView(id){
   `<div class="view">
     <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/quote/${id}?v=${Date.now()}"></iframe></div></div></div>
     <div style="display:flex;flex-direction:column;gap:16px">
-      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by WhatsApp or e-mail — it's marked as sent automatically.</span></div></div>`
+      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by e-mail — it's marked as sent automatically.</span></div></div>`
         :!conv&&st!=='declined'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Customer said yes?</b><span>Click Convert to invoice. The items and prices are copied into a new draft invoice.</span></div></div>`:''}
       <div class="card"><div class="card-b">
         <div class="muted" style="font-size:13px">Quotation total</div><div class="big-bal">${money(qt.total)}</div>
@@ -4872,12 +4757,11 @@ async function pgQuoteView(id){
 }
 
 /* ------------------------------------------------------------------ feedback */
-// GitHub works for everyone; WhatsApp and e-mail show only when FEEDBACK_WHATSAPP / FEEDBACK_EMAIL are filled in (Python side).
+// GitHub works for everyone; e-mail shows only when FEEDBACK_EMAIL is filled in (Python side).
 async function feedbackModal(){
   let f;try{f=await api('GET','/api/feedback')}catch(e){return fail(e)}
   const info=`Eazy Invoice ${f.version} · ${f.os} · ${LANG}`;
   const opts=[];
-  if(f.whatsapp)opts.push(['wa','chat','WhatsApp','Chat with us directly.']);
   if(f.email)opts.push(['em','mail','E-mail',f.email]);
   opts.push(['gh','github','GitHub','Post it on our public page. Needs a free GitHub account.']);
   const el=modal({title:'Send feedback',ok:'Close',cancel:'',body:`
@@ -4890,8 +4774,7 @@ async function feedbackModal(){
     const msg=$('[name=fb_msg]',el).value.trim();
     if(!msg){toast('Please write your message first.');$('[name=fb_msg]',el).focus();return}
     const text=`${msg}\n\n— ${info}`,k=b.dataset.fb;
-    const url=k==='wa'?`https://wa.me/${f.whatsapp}?text=${encodeURIComponent(text)}`
-      :k==='em'?`mailto:${f.email}?subject=${encodeURIComponent('Eazy Invoice feedback')}&body=${encodeURIComponent(text)}`
+    const url=k==='em'?`mailto:${f.email}?subject=${encodeURIComponent('Eazy Invoice feedback')}&body=${encodeURIComponent(text)}`
       :`${f.github}?title=${encodeURIComponent(msg.split('\n')[0].slice(0,80))}&body=${encodeURIComponent(msg+'\n\n---\n'+info)}`;
     try{await api('POST','/api/open-url',{url});toast('Opening… thank you for your feedback!');el.remove()}catch(e){fail(e)}
   });
@@ -4903,7 +4786,7 @@ function customerModal(c,onSaved,intro){
   modal({title:c.id?'Edit customer':intro?'Who is this invoice for?':'New customer',wide:1,ok:c.id?'Save changes':'Add customer',body:`
     ${intro?`<p class="muted" style="margin:0">${intro}</p>`:''}
     <div class="row c2">${field('Name','name',c.name,{req:1,ph:'Person or business name'})}${field('Company','company',c.company,{ph:'Optional'})}
-    ${field('Email','email',c.email,{type:'email',ph:'For sending by e-mail'})}${field('Phone','phone',c.phone,{ph:'For WhatsApp, e.g. 012-345 6789'})}</div>
+    ${field('Email','email',c.email,{type:'email',ph:'For sending by e-mail'})}${field('Phone','phone',c.phone,{ph:'e.g. 012-345 6789'})}</div>
     ${field('Billing address','address',c.address,{type:'textarea'})}
     ${S.einvoice_enabled==='1'?`<div class="adv-box"><div class="adv-t">${ic('shield',14)} LHDN e-Invoice details</div>
       <div class="row c2">${field('TIN (Tax Identification No.)','tax_id',c.tax_id,{ph:'e.g. C1234567890 or IG…'})}${field('SST registration no.','sst_no',c.sst_no,{ph:'If registered'})}
@@ -5150,7 +5033,7 @@ async function pgSettings(){
    <div class="card set-sec" id="lang"><div class="card-h"><div><h3>Language · Bahasa · 语言</h3><div class="desc">The app and your documents can use different languages.</div></div></div><div class="card-b">
      <div class="row c2"><div class="f"><label>App language</label><select class="in" name="lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select></div>
        <div class="f"><label>Documents &amp; messages to customers</label><select class="in" name="doc_lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.doc_lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select>
-       <div class="hint">Invoices, receipts, delivery orders, WhatsApp and e-mail messages.</div></div></div>
+       <div class="hint">Invoices, receipts, delivery orders and e-mail messages.</div></div></div>
    </div></div>
    <div class="card set-sec" id="look"><div class="card-h"><div><h3>Appearance</h3><div class="desc">Accent colour for the app and your documents.</div></div></div><div class="card-b">
      <div class="swatches" id="sw">${ACCENTS.map(c=>`<button data-c="${c}" style="background:${c}" class="${c===S.accent?'on':''}" title="${c}"></button>`).join('')}
@@ -5337,7 +5220,7 @@ function renderOnboarding(st){
         <p class="lead">Your first invoice takes about a minute. A short checklist on the dashboard shows what's next — nothing is required up front.</p>
         <div class="feat">
           <div><i>${ic('file',18)}</i><b>Create</b><span>Pick a customer, add what you sold.</span></div>
-          <div><i>${ic('send',18)}</i><b>Send</b><span>By WhatsApp, e-mail or as a PDF.</span></div>
+          <div><i>${ic('send',18)}</i><b>Send</b><span>By e-mail or as a PDF.</span></div>
           <div><i>${ic('wallet',18)}</i><b>Get paid</b><span>Record payments, send receipts.</span></div>
           <div><i>${ic('shield',18)}</i><b>Private</b><span>Everything stays on this computer.</span></div>
         </div>
@@ -5345,7 +5228,7 @@ function renderOnboarding(st){
     $('#root').innerHTML=`<div class="ob"><div class="ob-card">
       <div class="ob-side"><div class="logo" style="padding:0"><div class="logo-mark">${LOGO}</div><div><b style="font-size:17px">Eazy Invoice</b><small style="color:rgba(255,255,255,.75)">Simple invoicing</small></div></div>
         <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
-        <div class="note"><div class="my-badge">🇲🇾 Made for Malaysia</div>RM, SST, LHDN e-Invoice details, DuitNow and WhatsApp built in. No account, no cloud — your data stays on this computer.</div></div>
+        <div class="note"><div class="my-badge">🇲🇾 Made for Malaysia</div>RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.</div></div>
       <div class="ob-main"><div class="ob-body" id="obBody">${body}</div>
         <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:adding?`<button class="btn ghost" id="obCancel">${ic('back',15)} Cancel</button>`:'<span></span>'}
           <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
@@ -6575,6 +6458,8 @@ Object.assign(TR.ms,{"Opening…": "Sedang dibuka…", "Open WhatsApp": "Buka Wh
 Object.assign(TR.zh,{"Opening…": "正在打开…", "Open WhatsApp": "打开 WhatsApp", "The PDF is attached. Then press Enter to send.": "PDF 就附上了，再按 Enter 发送。", "Ctrl+V did not work?": "Ctrl+V 没反应？", "Save the PDF": "保存 PDF", "and drag it into the chat.": "，再拖进聊天窗口。", "In the chat, press": "在聊天窗口按", "Could not copy the PDF. Save the PDF and drag it into the chat.": "无法复制 PDF。请保存 PDF，再拖进聊天窗口。", "PDF copied — press Ctrl+V in the WhatsApp chat": "PDF 已复制——在 WhatsApp 聊天窗口按 Ctrl+V", "Could not copy the PDF. Save the PDF and attach it in the chat instead.": "无法复制 PDF。请保存 PDF，再在聊天里附上。", "Copying the PDF works in the Windows app only.": "只有 Windows 版可以复制 PDF。"});
 TRX.ms.push([/^The message is filled in and (.+) is copied for you\.$/,"Mesej sudah diisi dan $1 sudah disalin untuk anda."]);
 TRX.zh.push([/^The message is filled in and (.+) is copied for you\.$/,"信息已填好，$1 也已经帮你复制好。"]);
+Object.assign(TR.ms,{"Send it by e-mail": "Hantar melalui e-mel", "Printed on every new invoice and added to e-mail messages.": "Dicetak pada setiap invois baharu dan ditambah dalam mesej e-mel.", "Send it by e-mail — it's marked as sent automatically.": "Hantar melalui e-mel — ia ditanda sebagai dihantar secara automatik.", "e.g. 012-345 6789": "cth. 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "Invois, resit, nota penghantaran dan mesej e-mel.", "By e-mail or as a PDF.": "Melalui e-mel atau sebagai PDF.", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "RM, SST, butiran e-Invois LHDN dan DuitNow tersedia. Tiada akaun, tiada awan — data anda kekal di komputer ini."});
+Object.assign(TR.zh,{"Send it by e-mail": "用电邮发送", "Printed on every new invoice and added to e-mail messages.": "会印在每张新发票上，也会加进电邮信息里。", "Send it by e-mail — it's marked as sent automatically.": "用电邮发送——发送后会自动标记为已发送。", "e.g. 012-345 6789": "例如 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "发票、收据、送货单和电邮信息。", "By e-mail or as a PDF.": "用电邮发送，或存成 PDF。", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "内置 RM、SST、LHDN 电子发票资料和 DuitNow。不用注册账号，不用云端——资料只存在这台电脑里。"});
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],

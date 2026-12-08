@@ -14,7 +14,6 @@ making the first invoice a minute later. A short checklist on the dashboard show
 ## Made for Malaysia
 
 - **RM, SST and local formats** by default (RM 1,234.56, `012-345 6789` phone numbers)
-- **WhatsApp sending.** Local numbers get the +60 country code automatically, and the message is written for you
 - **DuitNow / bank details** printed on every invoice and added to every message
 - **LHDN e-Invoice preparation.** An optional switch adds the fields MyInvois asks for (TIN, BRN / MyKad, SST no.,
   MSIC, classification codes) and shows a checklist of what is still missing. *Eazy Invoice does not submit to MyInvois.*
@@ -29,14 +28,16 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **Quotations** | QT-0001…, sent as a PDF like invoices. "Convert to invoice" turns an accepted quotation into a draft invoice |
 | **Receipts** | Created automatically for every payment (RCT-0001…), ready to send as a PDF |
 | **Delivery orders** | One click from any invoice: no prices, with signature boxes |
-| **Send** | WhatsApp (message + PDF) or e-mail (sent directly with the PDF attached, or through your e-mail app) |
+| **Send** | By e-mail: sent directly with the PDF attached, or through your e-mail app |
+| **To do today** | Dashboard list of overdue and due-soon invoices, expiring quotations and unsent drafts, with one-click reminders |
+| **Statements** | One PDF per customer with all their unpaid invoices and the total owed |
 | **Reminders** | Overdue and part-paid invoices get a polite reminder message instead |
 | **Dashboard & reports** | Outstanding, overdue, received, top customers and items, payments by method |
 | **Export** | Invoices, invoice lines, payments and customers to Excel (CSV) |
 | **Several companies** | Switch from the bottom-left corner. Each company has its own invoices, customers, numbering, settings and password |
 | **Safe data** | One SQLite file per company in your user folder, a daily automatic backup, plus backup and restore |
 | **Updates** | Checks GitHub for new versions; installs and restarts by itself (data is backed up first) |
-| **Feedback** | Bottom-left button: opens a pre-filled GitHub issue (WhatsApp / e-mail can be switched on in `FEEDBACK_WHATSAPP` / `FEEDBACK_EMAIL`) |
+| **Feedback** | Bottom-left button: opens a pre-filled GitHub issue (e-mail can be switched on in `FEEDBACK_EMAIL`) |
 | **Privacy** | Runs only on your computer. Optional password lock |
 | **Tray** | Closing the window keeps it ready next to the clock; right-click → Quit |
 
@@ -122,10 +123,10 @@ build-tools/               icon, version file, PyInstaller build, release script
 ### 中文简介
 
 Eazy Invoice 是专为马来西亚小商家设计的免费开源发票软件，支持中文、英文和马来文。只要输入商家名称就能开始开发票，
-支持收据、送货单、WhatsApp / 电邮发送、SST，以及 LHDN 电子发票所需资料的整理。资料只保存在您自己的电脑，不需要注册账号。
+支持收据、送货单、电邮发送、SST，以及 LHDN 电子发票所需资料的整理。资料只保存在您自己的电脑，不需要注册账号。
 
 ### Ringkasan Bahasa Melayu
 
 Eazy Invoice ialah perisian invois percuma dan sumber terbuka untuk perniagaan kecil di Malaysia, dalam Bahasa Melayu,
 English dan 中文. Masukkan nama perniagaan dan terus buat invois. Ia menyokong resit, nota penghantaran, penghantaran
-melalui WhatsApp / e-mel, SST, dan penyediaan butiran e-Invois LHDN. Data disimpan dalam komputer anda sahaja, tanpa akaun.
+melalui e-mel, SST, dan penyediaan butiran e-Invois LHDN. Data disimpan dalam komputer anda sahaja, tanpa akaun.
