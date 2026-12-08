@@ -156,6 +156,8 @@ DEFAULT_SETTINGS = {
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from_name": "",
     # app behaviour
     "update_check": "1", "guide_dismissed": "0",
+    # native window: the close button hides the window to the system tray (right-click the tray icon to quit)
+    "close_to_tray": "1", "tray_tip_shown": "0",
     # languages: lang = the app screens, doc_lang = invoices, receipts, delivery orders and messages to customers
     "lang": "en", "doc_lang": "en",
     "password_hash": "", "password_salt": "",
@@ -783,6 +785,8 @@ def api_settings_get(h, q):
     out["version"] = APP_VERSION
     out["can_self_update"] = FROZEN and os.name == "nt"
     out["releases_page"] = RELEASES_PAGE
+    out["native"] = bool(STATE.get("window"))
+    out["tray"] = bool(STATE.get("tray"))
     return out
 
 
@@ -1429,6 +1433,7 @@ def api_update_install(h, q):
         srv.shutdown()
         srv.server_close()
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        stop_tray()
         subprocess.Popen([exe, "--port", str(STATE["port"]), "--after-update"], close_fds=True, creationflags=flags)
         os._exit(0)
     threading.Thread(target=restart, daemon=True).start()
@@ -1461,7 +1466,7 @@ def api_guide(h, q):
 def api_shutdown(h, q):
     h.send_json({"ok": True, "native": bool(STATE.get("window"))})
     if STATE.get("window"):
-        threading.Thread(target=close_window, daemon=True).start()  # main() then stops the server
+        threading.Thread(target=quit_app, daemon=True).start()  # main() then stops the server
     else:
         threading.Thread(target=lambda: (time.sleep(0.3), STATE["server"].shutdown()), daemon=True).start()
 
@@ -2331,14 +2336,85 @@ class NativeBridge:
         return path
 
     def quit(self):
-        threading.Thread(target=close_window, daemon=True).start()
+        threading.Thread(target=quit_app, daemon=True).start()
 
 
-def close_window():
+def quit_app():
+    """Really quit: remove the tray icon and close the window (main() then stops the server)."""
+    STATE["quitting"] = True
     time.sleep(0.2)
+    stop_tray()
     win = STATE.get("window")
     if win:
         win.destroy()
+
+
+# ---- system tray: closing the window keeps Eazy Invoice running next to the clock; right-click → Quit
+
+TRAY_TEXT = {
+    "en": ("Open Eazy Invoice", "Quit Eazy Invoice", "Eazy Invoice is still running here. Right-click this icon and choose Quit to close it completely."),
+    "ms": ("Buka Eazy Invoice", "Keluar dari Eazy Invoice", "Eazy Invoice masih berjalan di sini. Klik kanan ikon ini dan pilih Keluar untuk menutupnya sepenuhnya."),
+    "zh": ("打开 Eazy Invoice", "退出 Eazy Invoice", "Eazy Invoice 仍在这里运行。右键点击这个图标，选择“退出”即可完全关闭。"),
+}
+
+
+def tray_image(size=64):
+    from PIL import Image, ImageDraw
+    k = size / 100
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.polygon([(x * k, y * k) for x, y in [(18, 10), (64, 10), (82, 28), (82, 30), (40, 30), (40, 42), (72, 42), (72, 58),
+                                           (40, 58), (40, 70), (82, 70), (82, 90), (18, 90)]], fill=_rgb(get_settings().get("accent")) + (255,))
+    d.polygon([(x * k, y * k) for x, y in [(61.5, 14.5), (73.5, 26.5), (61.5, 26.5)]], fill=(0, 0, 0, 0))
+    return img
+
+
+def start_tray():
+    """Show the tray icon (pystray). Returns False if it is not available; then closing the window quits."""
+    try:
+        import pystray
+    except Exception:  # noqa
+        return False
+    lang = get_settings().get("lang") if get_settings().get("lang") in TRAY_TEXT else "en"
+    open_txt, quit_txt, _tip = TRAY_TEXT[lang]
+    try:
+        icon = pystray.Icon("EazyInvoice", tray_image(), APP_NAME, menu=pystray.Menu(
+            pystray.MenuItem(open_txt, lambda i, it: threading.Thread(target=bring_to_front, daemon=True).start(), default=True),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(quit_txt, lambda i, it: threading.Thread(target=quit_app, daemon=True).start())))
+        STATE["tray"] = icon
+        threading.Thread(target=icon.run, daemon=True).start()
+        return True
+    except Exception:  # noqa
+        traceback.print_exc()
+        STATE.pop("tray", None)
+        return False
+
+
+def stop_tray():
+    icon = STATE.pop("tray", None)
+    if icon:
+        try:
+            icon.stop()
+        except Exception:  # noqa
+            pass
+
+
+def on_window_closing():
+    """The window's close button. With the tray: hide instead of quitting (return False cancels the close)."""
+    if STATE.get("quitting") or not STATE.get("tray") or get_settings().get("close_to_tray") == "0":
+        stop_tray()
+        return True
+    win = STATE.get("window")
+    threading.Thread(target=win.hide, daemon=True).start()
+    if get_settings().get("tray_tip_shown") != "1":  # explain once where the app went
+        put_settings({"tray_tip_shown": "1"})
+        lang = get_settings().get("lang") if get_settings().get("lang") in TRAY_TEXT else "en"
+        try:
+            STATE["tray"].notify(TRAY_TEXT[lang][2], APP_NAME)
+        except Exception:  # noqa
+            pass
+    return False
 
 
 def bring_to_front():
@@ -2346,8 +2422,8 @@ def bring_to_front():
     if not win:
         return False
     try:
-        win.restore()
         win.show()
+        win.restore()
         win.on_top = True  # briefly on top so it really comes to the front
         time.sleep(0.3)
         win.on_top = False
@@ -2370,12 +2446,16 @@ def smoke_test(win, out):
                    lang_switch=bool(win.evaluate_js("!!document.querySelector('[data-lang=zh]')")),
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
         res["pdfs"] = smoke_pdfs()
-        res["ok"] = res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values())
+        res["tray"] = bool(STATE.get("tray_ok"))
+        if res["tray"]:  # the close button must hide the window, not quit
+            res["close_hides"] = on_window_closing() is False and STATE.get("window") is not None
+        res["ok"] = (res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values())
+                     and res["tray"] == res.get("close_hides", False))
     except Exception as e:  # noqa
         res["error"] = repr(e)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
-    win.destroy()
+    quit_app()
 
 
 def webview_available():
@@ -2425,9 +2505,12 @@ def run_native_window(url):
         win = webview.create_window(APP_NAME, url, width=1380, height=900, min_size=(1024, 680), js_api=NativeBridge(),
                                     text_select=True, background_color="#f5f6fa")
         STATE["window"] = win
+        win.events.closing += on_window_closing
+        STATE["tray_ok"] = start_tray()
         if smoke:
             win.events.loaded += lambda: threading.Thread(target=smoke_test, args=(win, smoke), daemon=True).start()
         webview.start(gui="edgechromium" if os.name == "nt" else None)
+        stop_tray()
         return True
     except Exception:  # noqa - e.g. the WebView2 runtime is missing: fall back to the browser
         traceback.print_exc()
@@ -3749,6 +3832,7 @@ async function pgSettings(){
      <div style="display:flex;gap:8px;flex-wrap:wrap">${[['invoices','Invoices'],['items','Invoice lines'],['payments','Payments & receipts'],['customers','Customers']].map(x=>`<button class="btn sm" data-exp="${x[0]}">${ic('sheet',14)} ${x[1]}</button>`).join('')}</div>
    </div></div>
    <div class="card set-sec" id="about"><div class="card-h"><div><h3>Updates &amp; help</h3><div class="desc">Eazy Invoice ${esc(S.version)} · free and open source</div></div></div><div class="card-b">
+     ${S.tray?sw('close_to_tray',S.close_to_tray!=='0','Keep running in the tray when I close the window','The close button hides Eazy Invoice next to the clock. Right-click its icon there and choose Quit to close it completely.'):''}
      ${sw('update_check',S.update_check!=='0','Check for updates automatically','Looks for a new version when the app opens. Your data is backed up before every update.')}
      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="updBtn">${ic('refresh',15)} Check for updates now</button>
        ${S.guide_dismissed==='1'?`<button class="btn ghost" id="guideBack">${ic('help',15)} Show the Get-started checklist</button>`:''}</div>
@@ -3772,6 +3856,7 @@ async function pgSettings(){
   $('#smtpTest').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
     try{await saveAll();await api('POST','/api/email/test',{to:S.company_email||S.smtp_user});toast('Test e-mail sent to '+(S.company_email||S.smtp_user));renderShell();route()}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
   const sc=$('#smtpClear');if(sc)sc.onclick=async()=>{try{S=await api('PUT','/api/settings',{clear_smtp_pass:true});toast('E-mail password removed');route()}catch(e){fail(e)}};
+  const ct=$('[name=close_to_tray]');if(ct)ct.onchange=async e=>{try{S=await api('PUT','/api/settings',{close_to_tray:e.target.checked?'1':'0'});toast(e.target.checked?'Closing the window keeps Eazy Invoice in the tray':'Closing the window quits Eazy Invoice')}catch(err){fail(err)}};
   $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
   $('#updBtn').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Checking…';
     try{const u=await api('GET','/api/update/check?force=1');if(u.available)updateModal(u);else toast(`You have the latest version (${u.current})`)}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
@@ -3921,7 +4006,7 @@ function renderOnboarding(){
 
 /* ------------------------------------------------------------------ translations (Bahasa Melayu, 中文) */
 // Key = the English text exactly as it appears on screen. To fix or add a translation, edit these tables.
-Object.assign(TR.ms,{"Could not read the file.":"Fail tidak dapat dibaca.","Could not create the backup.":"Sandaran tidak dapat dicipta.","Download backup":"Muat turun sandaran"});
+Object.assign(TR.ms,{"Keep running in the tray when I close the window":"Terus berjalan di dulang sistem bila tetingkap ditutup","The close button hides Eazy Invoice next to the clock. Right-click its icon there and choose Quit to close it completely.":"Butang tutup menyembunyikan Eazy Invoice di sebelah jam. Klik kanan ikonnya di situ dan pilih Keluar untuk menutupnya sepenuhnya.","Closing the window keeps Eazy Invoice in the tray":"Menutup tetingkap akan mengekalkan Eazy Invoice di dulang sistem","Closing the window quits Eazy Invoice":"Menutup tetingkap akan menamatkan Eazy Invoice","Could not read the file.":"Fail tidak dapat dibaca.","Could not create the backup.":"Sandaran tidak dapat dicipta.","Download backup":"Muat turun sandaran"});
 Object.assign(TR.ms,{
 "Dashboard": "Papan pemuka",
 "Invoices": "Invois",
@@ -4445,7 +4530,7 @@ Object.assign(TR.ms,{
 "Welcome to Eazy Invoice! Your Tommy Invoice data was moved over automatically.": "Selamat datang ke Eazy Invoice! Data Tommy Invoice anda telah dipindahkan secara automatik.",
 "Receipts and delivery orders need the fpdf2 package: run  pip install fpdf2 pillow": "Resit dan nota penghantaran memerlukan pakej fpdf2: jalankan  pip install fpdf2 pillow"
 });
-Object.assign(TR.zh,{"Could not read the file.":"无法读取文件。","Could not create the backup.":"无法建立备份。","Download backup":"下载备份"});
+Object.assign(TR.zh,{"Keep running in the tray when I close the window":"关闭窗口时缩小到右下角托盘继续运行","The close button hides Eazy Invoice next to the clock. Right-click its icon there and choose Quit to close it completely.":"点关闭按钮时，Eazy Invoice 会缩小到时钟旁边。在那里右键点击图标，选择“退出”才会完全关闭。","Closing the window keeps Eazy Invoice in the tray":"关闭窗口时会缩小到托盘","Closing the window quits Eazy Invoice":"关闭窗口时会直接退出","Could not read the file.":"无法读取文件。","Could not create the backup.":"无法建立备份。","Download backup":"下载备份"});
 Object.assign(TR.zh,{
 "Dashboard": "首页",
 "Invoices": "发票",
