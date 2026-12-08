@@ -6,6 +6,14 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.3.1
+
+- Fixed: Export to Excel (CSV) in Settings showed "is not a valid file filter" and saved nothing
+
+### 中文
+
+- 修正：在设置里"导出到 Excel（CSV）"时出现 "is not a valid file filter"，文件没有保存
+
 ## 2.3.0
 
 - Quotations: send a price before the work (QT-0001…). When the customer agrees, "Convert to invoice" copies it
