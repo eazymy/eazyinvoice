@@ -72,14 +72,12 @@ Releases are built by GitHub Actions (`.github/workflows/release.yml`) on a Wind
 built locally. Every push to `main` also builds the app and opens it once as a check; the exe is attached to the
 workflow run as an artifact.
 
-1. Raise `APP_VERSION` at the top of `eazy_invoice.py` (for example `2.0.1`) and push the change.
-2. Create a tag with the same version, written like `v2.0.1`. The tag message becomes the "What's new" text that users see:
-   ```bash
-   git tag -a v2.0.1 -m "What's new in this version"
-   git push origin v2.0.1
-   ```
-   You can also do this on GitHub: **Releases → Draft a new release → choose a tag → v2.0.1**.
-3. The workflow builds `Eazy-Invoice.exe`, writes `latest.json` (version, download link, SHA-256) and publishes the release.
+1. Raise `APP_VERSION` at the top of `eazy_invoice.py` (for example `2.0.1`).
+2. Add a `## 2.0.1` section to `CHANGELOG.md`. It becomes the "What's new" text users see in the update dialog.
+3. Push to `main`. The workflow sees that `v2.0.1` has no release yet, builds `Eazy-Invoice.exe`, checks it,
+   writes `latest.json` (version, download link, SHA-256) and publishes the release with the tag `v2.0.1`.
+
+(Pushing a `v2.0.1` tag works too; the tag message is then used as the notes.)
 
 Every installed copy checks `releases/latest/download/latest.json`. When it finds a newer version it offers to update,
 downloads the new exe, verifies the SHA-256, backs up the data, swaps the file and restarts.
@@ -100,7 +98,8 @@ customers are in `SHARE_TEXT`. Improvements from native speakers are very welcom
 
 ```
 eazy_invoice.py            the whole app (server, PDFs, interface), Python standard library + fpdf2 + pywebview
-.github/workflows/         Windows build check on every push; builds and publishes releases for v* tags
+.github/workflows/         Windows build check on every push; publishes a release when APP_VERSION is new
+CHANGELOG.md               release notes, one section per version
 eazy-invoice-logo.svg/png  logo
 build-tools/               icon, version file, PyInstaller build, release script
 ```
