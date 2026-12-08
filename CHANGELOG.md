@@ -6,6 +6,19 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.3.2
+
+- Three invoice styles: Classic, Minimal and Bold. Pick one when you set up, or any time in Settings → Appearance.
+  Invoices, quotations, receipts, delivery orders and statements all follow it
+- First-time set-up now asks for your address, phone and e-mail (optional), plus the style and colour, with a live preview
+- The set-up screen now fills the whole window
+
+### 中文
+
+- 新增三种单据风格：经典、简约、醒目。首次设置时可以选，之后也能在"设置 → 外观"里换。发票、报价单、收据、送货单和对账单都会跟着变
+- 首次设置会直接填写地址、电话和电邮（可不填），还能选风格和颜色，旁边有实时预览
+- 首次设置画面改为占满整个窗口
+
 ## 2.3.1
 
 - Fixed: Export to Excel (CSV) in Settings showed "is not a valid file filter" and saved nothing

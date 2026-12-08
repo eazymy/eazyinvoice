@@ -167,7 +167,7 @@ DEFAULT_SETTINGS = {
     "invoice_prefix": "INV-", "next_number": "1", "number_padding": "4",
     "default_due_days": "14", "tax_label": "SST", "default_tax_rate": "0",
     "default_notes": "Thank you for your business!", "default_terms": "", "payment_info": "",
-    "accent": "#035e57",
+    "accent": "#035e57", "doc_style": "classic",  # doc_style: classic / minimal / bold
     # receipts & delivery orders
     "receipt_prefix": "RCT-", "next_receipt": "1", "do_prefix": "DO-", "next_do": "1",
     # quotations
@@ -2389,10 +2389,21 @@ table.items{width:100%;border-collapse:collapse;margin-top:24px}
 .foot{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:28px;page-break-inside:avoid}
 .foot .txt{white-space:pre-line;color:#475569;font-size:11.5px}
 .end{margin-top:auto;padding-top:26px;text-align:center;color:#94a3b8;font-size:10.5px}
+.st-minimal .accent-bar,.st-bold .accent-bar{display:none}
+.st-minimal .title h1{color:#0f172a}
+.st-minimal .panel{background:none;border-radius:0;padding:16px 0;border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0}
+.st-minimal .sum .bal td{background:none;color:$accent !important;border-top:2px solid $accent;border-radius:0 !important}
+.st-bold .head{background:$accent;margin:-16mm -16mm 0;padding:12mm 16mm 9mm}
+@media print{.st-bold .head{margin:-2mm -16mm 0}}
+.st-bold .brand .name,.st-bold .title h1,.st-bold .title .no{color:#fff}
+.st-bold .brand .meta{color:rgba(255,255,255,.85)}
+.st-bold .brand img{background:#fff;padding:6px 8px;border-radius:8px}
+.st-bold .title .draft{color:#fff;border-color:rgba(255,255,255,.6)}
+.st-bold .items th{background:$accent;color:#fff;border-bottom:0;padding:8px 10px}
 .stamp{position:absolute;top:118mm;left:50%;transform:translate(-50%,-50%) rotate(-16deg);font-size:92px;font-weight:900;
   letter-spacing:.12em;color:$stampc;opacity:.13;border:8px solid $stampc;padding:0 30px;border-radius:20px;pointer-events:none}
 </style></head>
-<body><div class="page"><div class="accent-bar"></div>$stamp
+<body class="st-$style"><div class="page"><div class="accent-bar"></div>$stamp
 <div class="head">
   <div class="brand">$logo<div class="name">$company</div><div class="meta">$company_meta</div></div>
   <div class="title"><h1>$doc_title</h1><div class="no"># $number</div>$draft</div>
@@ -2649,6 +2660,14 @@ def do_spec(inv, s):
     }
 
 
+DOC_STYLES = ("classic", "minimal", "bold")
+
+
+def doc_style(s):
+    v = (s or {}).get("doc_style")
+    return v if v in DOC_STYLES else "classic"
+
+
 def render_doc_pdf(spec, s):
     """Draw one document spec as an A4 PDF with fpdf2. Returns bytes."""
     import base64
@@ -2659,6 +2678,8 @@ def render_doc_pdf(spec, s):
 
     accent = _rgb(s.get("accent"))
     soft = _rgb(hex_soft("#%02x%02x%02x" % accent))
+    style = doc_style(s)
+    WHITE = (255, 255, 255)
     INK, TXT, SLATE, MUTED, FAINT, LINE = (15, 23, 42), (30, 41, 59), (71, 85, 105), (100, 116, 139), (148, 163, 184), (226, 232, 240)
     cust = spec["party"]
     footer_txt = " · ".join(x for x in [s.get("company_name"), s.get("company_email"), s.get("company_phone")] if x)
@@ -2727,8 +2748,8 @@ def render_doc_pdf(spec, s):
 
     cjk_labels = doc_lang(s) == "zh"  # Chinese labels read better a little larger and without letter-spacing
 
-    def label(x, y, txt, w=60, align="L"):
-        cell(x, y, w, txt.upper(), 7.8 if cjk_labels else 6.8, True, MUTED, align, spacing=0.2 if cjk_labels else 0.7)
+    def label(x, y, txt, w=60, align="L", color=MUTED):
+        cell(x, y, w, txt.upper(), 7.8 if cjk_labels else 6.8, True, color, align, spacing=0.2 if cjk_labels else 0.7)
 
     L, R = 16.0, 194.0
     W = R - L
@@ -2736,8 +2757,9 @@ def render_doc_pdf(spec, s):
 
     def new_page():
         pdf.add_page()
-        pdf.set_fill_color(*accent)
-        pdf.rect(0, 0, 210, 1.8, style="F")
+        if style != "minimal":
+            pdf.set_fill_color(*accent)
+            pdf.rect(0, 0, 210, 1.8, style="F")
         return 16.0
 
     pdf.add_page()
@@ -2755,12 +2777,13 @@ def render_doc_pdf(spec, s):
                 pdf.set_xy(105 - tw / 2 - 2, 128 - 12.5)
                 pdf.cell(tw + 4, 25, word, align="C")
                 pdf.set_char_spacing(0)
-    pdf.set_fill_color(*accent)
-    pdf.rect(0, 0, 210, 1.8, style="F")
+    if style == "classic":
+        pdf.set_fill_color(*accent)
+        pdf.rect(0, 0, 210, 1.8, style="F")
 
-    # ---- header
+    # ---- header (bold: on a full-width band of the accent colour)
     y = 16.0
-    yl = y
+    logo_img = None
     logo = s.get("logo") or ""
     if logo.startswith("data:image/") and "," in logo:
         try:
@@ -2768,55 +2791,84 @@ def render_doc_pdf(spec, s):
             from PIL import Image as _Img
             iw, ih = _Img.open(io.BytesIO(raw)).size
             h_ = min(15.0, 48.0 * ih / iw)
-            w_ = h_ * iw / ih
-            pdf.image(io.BytesIO(raw), x=L, y=yl, w=w_, h=h_)
-            yl += h_ + 3
+            logo_img = (raw, h_ * iw / ih, h_)
         except Exception:  # noqa - a broken logo should not stop the PDF
             traceback.print_exc()
     title = spec["title"]
     long_title = len(title) > 9  # "DELIVERY ORDER", "NOTA PENGHANTARAN"
     title_size = 19 if long_title else 24
     head_w = W - (100 if long_title else 70)
-    yl += multi(L, yl, head_w, s.get("company_name"), 13, True, INK, 1.25)
-    yl += multi(L, yl + 0.5, head_w, company_meta_text(s), 8.5, False, MUTED, 1.4)
-    cell(L, y - 1, W, title, title_size, True, accent, "R", spacing=2.6 if title_size == 24 else 1.6)
-    cell(L, y + 10.5, W, f"# {spec['number']}", 10, True, SLATE, "R")
+    band = style == "bold"
+    meta_text = company_meta_text(s)
+    if band:
+        name_c, meta_c, title_c, no_c = WHITE, tuple(int(c + (255 - c) * 0.82) for c in accent), WHITE, WHITE
+    else:
+        name_c, meta_c, title_c, no_c = INK, MUTED, (INK if style == "minimal" else accent), SLATE
+    yr = y + 16 + (6 if spec.get("badge") else 0)
+    if band:
+        left_h = (logo_img[2] + 3 if logo_img else 0) + multi(L, 0, head_w, s.get("company_name"), 13, True, INK, 1.25, dry=True) + \
+            (0.5 + multi(L, 0, head_w, meta_text, 8.5, False, MUTED, 1.4, dry=True) if meta_text else 0)
+        band_h = max(y + left_h, yr) + 7
+        pdf.set_fill_color(*accent)
+        pdf.rect(0, 0, 210, band_h, style="F")
+    yl = y
+    if logo_img:
+        raw, w_, h_ = logo_img
+        try:
+            if band:
+                pdf.set_fill_color(*WHITE)
+                pdf.rect(L - 2, yl - 1.5, w_ + 4, h_ + 3, style="F", round_corners=True, corner_radius=2)
+            pdf.image(io.BytesIO(raw), x=L, y=yl, w=w_, h=h_)
+            yl += h_ + 3
+        except Exception:  # noqa
+            traceback.print_exc()
+    yl += multi(L, yl, head_w, s.get("company_name"), 13, True, name_c, 1.25)
+    yl += multi(L, yl + 0.5, head_w, meta_text, 8.5, False, meta_c, 1.4)
+    cell(L, y - 1, W, title, title_size, True, title_c, "R", spacing=2.6 if title_size == 24 else 1.6)
+    cell(L, y + 10.5, W, f"# {spec['number']}", 10, True, no_c, "R")
     yr = y + 16
     if spec.get("badge"):
-        font(6.8, True, MUTED)
+        font(6.8, True, WHITE if band else MUTED)
         pdf.set_char_spacing(0.7)
         tw = pdf.get_string_width(spec["badge"]) + 7
-        pdf.set_draw_color(203, 213, 225)
+        pdf.set_draw_color(*(WHITE if band else (203, 213, 225)))
         pdf.set_line_width(0.25)
         pdf.rect(R - tw, yr + 0.5, tw, 4.6, style="D", round_corners=True, corner_radius=2.3)
         pdf.set_xy(R - tw, yr + 0.5)
         pdf.cell(tw, 4.6, spec["badge"], align="C")
         pdf.set_char_spacing(0)
         yr += 6
-    y = max(yl, yr) + 7
+    y = band_h + 8 if band else max(yl, yr) + 7
 
     # ---- party / facts panel
     pad = 6.0
+    px = 0.0 if style == "minimal" else pad
     lw = W * 0.55 - pad
     rx = L + W * 0.58
     cust_meta = customer_meta_text(cust, s)
-    left_h = 5 + multi(L + pad, 0, lw, cust.get("name"), 11, True, INK, 1.3, dry=True) + \
-        (1 + multi(L + pad, 0, lw, cust_meta, 9, False, SLATE, 1.4, dry=True) if cust_meta else 0)
+    left_h = 5 + multi(L + px, 0, lw, cust.get("name"), 11, True, INK, 1.3, dry=True) + \
+        (1 + multi(L + px, 0, lw, cust_meta, 9, False, SLATE, 1.4, dry=True) if cust_meta else 0)
     panel_h = max(left_h, 30 if spec.get("big") else 12) + pad * 2
-    pdf.set_fill_color(*soft)
-    pdf.rect(L, y, W, panel_h, style="F", round_corners=True, corner_radius=3.5)
+    if style == "minimal":
+        pdf.set_draw_color(*LINE)
+        pdf.set_line_width(0.25)
+        pdf.line(L, y, R, y)
+        pdf.line(L, y + panel_h, R, y + panel_h)
+    else:
+        pdf.set_fill_color(*soft)
+        pdf.rect(L, y, W, panel_h, style="F", round_corners=True, corner_radius=3.5)
     py = y + pad
-    label(L + pad, py, spec["party_label"])
+    label(L + px, py, spec["party_label"])
     ny = py + 5
-    ny += multi(L + pad, ny, lw, cust.get("name"), 11, True, INK, 1.3)
-    multi(L + pad, ny + 1, lw, cust_meta, 9, False, SLATE, 1.4)
-    cw = (R - pad - rx) / 2
+    ny += multi(L + px, ny, lw, cust.get("name"), 11, True, INK, 1.3)
+    multi(L + px, ny + 1, lw, cust_meta, 9, False, SLATE, 1.4)
+    cw = (R - px - rx) / 2
     for k, (flab, fval) in enumerate(spec["facts"][:2]):
         label(rx + k * cw, py, flab)
         cell(rx + k * cw, py + 4.5, cw, fval, 10, True, INK)
     if spec.get("big"):
         label(rx, py + 13, spec["big"][0])
-        cell(rx, py + 17.5, R - pad - rx, spec["big"][1], 17, True, accent)
+        cell(rx, py + 17.5, R - px - rx, spec["big"][1], 17, True, accent)
     y += panel_h + 8
 
     # ---- line items
@@ -2827,16 +2879,22 @@ def render_doc_pdf(spec, s):
     di = next(i for i, c in enumerate(cols) if c[1] is None)
 
     def table_head(y):
+        hc = MUTED
+        if style == "bold":
+            pdf.set_fill_color(*accent)
+            pdf.rect(L, y - 2.2, W, 7.7, style="F", round_corners=True, corner_radius=1.5)
+            hc = WHITE
         for i, (lab, _, align, _k) in enumerate(cols):
             if i == 0:
-                label(xs[i] + 1, y, lab, widths[i])
+                label(xs[i] + 1, y, lab, widths[i], color=hc)
             elif i == di:
-                label(xs[i] + 2, y, lab, widths[i])
+                label(xs[i] + 2, y, lab, widths[i], color=hc)
             else:
-                label(xs[i], y, lab, widths[i] - 2, align)
-        pdf.set_draw_color(*INK)
-        pdf.set_line_width(0.4)
-        pdf.line(L, y + 5.5, R, y + 5.5)
+                label(xs[i], y, lab, widths[i] - 2, align, color=hc)
+        if style != "bold":
+            pdf.set_draw_color(*INK)
+            pdf.set_line_width(0.4)
+            pdf.line(L, y + 5.5, R, y + 5.5)
         return y + 5.5
 
     y = table_head(y)
@@ -2883,10 +2941,17 @@ def render_doc_pdf(spec, s):
                 y += 10
             else:
                 y += 1
-                pdf.set_fill_color(*accent)
-                pdf.rect(tx, y, tw_, 9.5, style="F", round_corners=True, corner_radius=2.2)
-                cell(tx + 3, y + 2.4, 44, lab, 10.5, True, (255, 255, 255))
-                cell(tx, y + 2.4, tw_ - 3, val, 10.5, True, (255, 255, 255), "R")
+                if style == "minimal":
+                    pdf.set_draw_color(*accent)
+                    pdf.set_line_width(0.6)
+                    pdf.line(tx, y, R, y)
+                    bc = accent
+                else:
+                    pdf.set_fill_color(*accent)
+                    pdf.rect(tx, y, tw_, 9.5, style="F", round_corners=True, corner_radius=2.2)
+                    bc = WHITE
+                cell(tx + 3, y + 2.4, 44, lab, 10.5, True, bc)
+                cell(tx, y + 2.4, tw_ - 3, val, 10.5, True, bc, "R")
                 y += 9.5
 
     # ---- payment details / notes / terms (two columns)
@@ -2963,7 +3028,7 @@ def render_invoice_doc(inv, s, spec=None):
     cols = [c[0] for c in sp["columns"]]
     return DOC_TPL.safe_substitute(
         title=esc(sp["file_title"]),  # browsers use the title as the "Save as PDF" file name
-        accent=accent, soft=hex_soft(accent), stampc="#16a34a" if sp["stamp_kind"] == "paid" else "#dc2626",
+        accent=accent, soft=hex_soft(accent), style=doc_style(s), stampc="#16a34a" if sp["stamp_kind"] == "paid" else "#dc2626",
         stamp=stamp, logo=logo_html, company=esc(s.get("company_name")), company_meta=esc(company_meta_text(s)),
         doc_title=esc(sp["title"]), number=esc(inv["number"]),
         draft=f'<div class="draft">{esc(sp["badge"])}</div>' if sp["badge"] else "",
@@ -3403,6 +3468,11 @@ def smoke_pdfs():
                            ("delivery_order", f"/api/invoices/{inv['id']}/do")):
             data = call("GET", path, raw=True)
             out[f"{kind}_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    for st in DOC_STYLES:  # every invoice style must draw (bold and minimal take other paths through the PDF code)
+        call("PUT", "/api/settings", {"doc_style": st})
+        data = call("GET", f"/api/invoices/{inv['id']}/pdf", raw=True)
+        out[f"style_{st}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    call("PUT", "/api/settings", {"doc_style": "classic"})
     # quotation: PDF in both languages, then "Convert to invoice" must copy the lines and total
     qt = call("POST", "/api/quotes", {"customer_id": cu["id"], "number": f"SMOKEQ-{int(time.time())}",
                                       "items": [{"description": "报价 Quote item", "qty": 3, "unit_price": 2500}]})
@@ -3856,10 +3926,9 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .loading{display:grid;place-items:center;height:60vh;color:var(--muted)}
 
 /* onboarding & lock */
-.ob{min-height:100vh;display:grid;place-items:center;padding:24px;
-  background:radial-gradient(1200px 600px at 10% -10%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 60%),
-             radial-gradient(900px 500px at 110% 110%,color-mix(in srgb,#ec4899 16%,transparent),transparent 60%),var(--bg)}
-.ob-card{width:100%;max-width:980px;min-height:600px;background:#fff;border-radius:24px;box-shadow:0 30px 80px rgba(15,23,42,.14);display:grid;grid-template-columns:340px 1fr;overflow:hidden}
+.ob{min-height:100vh;background:#fff}
+.ob-card{width:100%;min-height:100vh;background:#fff;display:grid;grid-template-columns:minmax(300px,30%) 1fr}
+.ob-card>.ob-main{width:100%;max-width:820px;justify-self:center}
 .ob-side{background:linear-gradient(160deg,var(--accent),color-mix(in srgb,var(--accent) 50%,#1e1b4b));color:#fff;padding:36px 32px;display:flex;flex-direction:column;position:relative;overflow:hidden}
 .ob-side::after{content:"";position:absolute;width:340px;height:340px;border-radius:50%;background:rgba(255,255,255,.07);right:-140px;bottom:-120px}
 .ob-side::before{content:"";position:absolute;width:200px;height:200px;border-radius:50%;background:rgba(255,255,255,.06);left:-80px;top:40%}
@@ -3872,7 +3941,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .ob-steps .on i{background:#fff;color:var(--accent);border-color:#fff}
 .ob-steps .done i{background:rgba(255,255,255,.22);border-color:transparent}
 .ob-side .note{margin-top:auto;font-size:12.5px;opacity:.75;line-height:1.55;position:relative;z-index:1}
-.ob-main{padding:44px 48px;display:flex;flex-direction:column}
+.ob-main{padding:44px 56px;display:flex;flex-direction:column}
 .ob-main h2{font-size:27px;font-weight:750;margin-bottom:6px}
 .ob-main .lead{color:var(--muted);margin:0 0 28px;line-height:1.6;font-size:14.5px}
 .ob-body{display:flex;flex-direction:column;gap:16px;flex:1}
@@ -3889,8 +3958,8 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .opt b{display:block;margin-bottom:2px}
 .opt span{color:var(--muted);font-size:13px}
 .done-ill{width:84px;height:84px;border-radius:26px;background:var(--green-soft);color:var(--green);display:grid;place-items:center;margin-bottom:22px}
-.lock{min-height:100vh;display:grid;place-items:center;background:inherit}
-.lock-card{width:100%;max-width:400px;background:#fff;border-radius:22px;box-shadow:0 30px 80px rgba(15,23,42,.14);padding:38px 34px;text-align:center}
+.lock{min-height:100vh;display:grid;place-items:center;background:#fff}
+.lock-card{width:100%;max-width:400px;background:#fff;padding:38px 34px;text-align:center}
 .lock-card .logo-mark{margin:0 auto 18px;width:64px;height:64px}
 .lock-card h2{font-size:22px;margin-bottom:4px}
 .lock-card p{color:var(--muted);margin:0 0 22px}
@@ -3927,6 +3996,31 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .ob-prev .pv-title small{display:block;color:var(--muted);letter-spacing:0;font-size:11.5px;font-weight:600;margin-top:2px}
 .ob-prev .pv-lines{margin:14px 0 10px;display:flex;flex-direction:column;gap:7px}
 .ob-prev .pv-lines i{display:block;height:7px;border-radius:9px;background:var(--line-2)}
+.ob-prev.pv-classic{border-top:4px solid var(--accent)}
+.ob-prev.pv-minimal .pv-title{color:var(--ink)}
+.ob-prev.pv-minimal .pv-total{background:none;color:var(--accent);border-top:2px solid var(--accent);border-radius:0;padding:8px 2px}
+.ob-prev.pv-bold{padding-top:0;overflow:hidden}
+.ob-prev.pv-bold .pv-top{background:var(--accent);margin:0 -18px;padding:14px 18px}
+.ob-prev.pv-bold .pv-top b,.ob-prev.pv-bold .pv-title{color:#fff}
+.ob-prev.pv-bold .pv-top small,.ob-prev.pv-bold .pv-title small,.ob-prev.pv-bold .muted{color:rgba(255,255,255,.82)}
+.ob-prev.pv-bold .pv-top img{background:#fff;padding:3px 5px;border-radius:5px}
+.st-pick{max-width:520px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.st-pick button{border:1.5px solid var(--line);border-radius:12px;background:#fff;padding:8px 8px 7px;cursor:pointer;display:flex;flex-direction:column;gap:6px;font:inherit;font-size:12.5px;font-weight:600;color:var(--ink);text-align:center}
+.st-pick button:hover{border-color:color-mix(in srgb,var(--accent) 45%,#fff)}
+.st-pick button.on{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.st-thumb{position:relative;display:block;height:62px;border-radius:7px;background:#fff;border:1px solid var(--line-2);overflow:hidden;padding:9px 8px 0}
+.st-thumb i{display:block;height:4px;border-radius:3px;background:var(--line);margin-bottom:4px}
+.st-thumb .h{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px}
+.st-thumb .h b{width:30%;height:5px;border-radius:3px;background:#94a3b8}
+.st-thumb .h em{width:24%;height:6px;border-radius:3px;background:var(--accent)}
+.st-thumb .p{height:10px;border-radius:4px;background:var(--accent-soft);margin-bottom:5px}
+.st-thumb .t{position:absolute;right:8px;bottom:6px;width:34%;height:7px;border-radius:3px;background:var(--accent)}
+.st-thumb.classic::before{content:'';position:absolute;top:0;left:0;right:0;height:3px;background:var(--accent)}
+.st-thumb.minimal .h em{background:#334155}
+.st-thumb.minimal .p{background:none;border-top:1px solid var(--line);border-bottom:1px solid var(--line);border-radius:0}
+.st-thumb.minimal .t{background:none;border-top:2px solid var(--accent);border-radius:0;height:5px}
+.st-thumb.bold .h{margin:-9px -8px 6px;padding:8px 8px 7px;background:var(--accent)}
+.st-thumb.bold .h b,.st-thumb.bold .h em{background:rgba(255,255,255,.88)}
 .ob-prev .pv-total{display:flex;justify-content:space-between;align-items:center;background:var(--accent);color:#fff;border-radius:9px;padding:8px 12px;font-size:13px}
 .linkish{border:0;background:none;color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;padding:2px 0;align-self:flex-start}
 .linkish:hover{color:var(--accent)}
@@ -5018,6 +5112,8 @@ function readLogo(file){
       img.onerror=()=>rej(new Error('That image could not be read.'));img.src=fr.result};fr.readAsDataURL(file);
   });
 }
+const DOC_STYLE_LIST=[['classic','Classic'],['minimal','Minimal'],['bold','Bold']];
+function styleCards(cur){return `<div class="st-pick">${DOC_STYLE_LIST.map(x=>`<button type="button" data-style="${x[0]}" class="${x[0]===(cur||'classic')?'on':''}"><span class="st-thumb ${x[0]}"><span class="h"><b></b><em></em></span><span class="p"></span><i style="width:80%"></i><i style="width:60%"></i><span class="t"></span></span>${x[1]}</button>`).join('')}</div>`}
 function currencySelect(cur){return `<select class="in" name="currency">${CURRENCIES.map(c=>`<option value="${c[0]}" data-sym="${esc(c[1])}" ${c[0]===cur?'selected':''}>${c[0]} — ${c[2]}</option>`).join('')}${CURRENCIES.some(c=>c[0]===cur)?'':`<option value="${esc(cur)}" selected>${esc(cur)}</option>`}</select>`}
 async function pgSettings(){
   S=await api('GET','/api/settings');let logo=S.logo;
@@ -5059,10 +5155,12 @@ async function pgSettings(){
        <div class="f"><label>Documents &amp; messages to customers</label><select class="in" name="doc_lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.doc_lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select>
        <div class="hint">Invoices, receipts, delivery orders and e-mail messages.</div></div></div>
    </div></div>
-   <div class="card set-sec" id="look"><div class="card-h"><div><h3>Appearance</h3><div class="desc">Accent colour for the app and your documents.</div></div></div><div class="card-b">
+   <div class="card set-sec" id="look"><div class="card-h"><div><h3>Appearance</h3><div class="desc">Invoice style and accent colour for the app and your documents.</div></div></div><div class="card-b">
+     <div class="f"><label>Invoice style</label><div id="stSet">${styleCards(S.doc_style)}</div><input type="hidden" name="doc_style" value="${esc(S.doc_style||'classic')}"></div>
+     <div class="f" style="margin-bottom:0"><label>Colour</label>
      <div class="swatches" id="sw">${ACCENTS.map(c=>`<button data-c="${c}" style="background:${c}" class="${c===S.accent?'on':''}" title="${c}"></button>`).join('')}
        <label class="btn sm" style="margin-left:6px">Custom <input type="color" id="customC" value="${esc(S.accent)}" style="width:22px;height:22px;border:0;padding:0;background:none"></label></div>
-     <input type="hidden" name="accent" value="${esc(S.accent)}">
+     <input type="hidden" name="accent" value="${esc(S.accent)}"></div>
    </div></div>
    <div class="save-row"><button class="btn primary" id="saveSet">${ic('check',16)} Save settings</button></div>
   </div>
@@ -5095,6 +5193,7 @@ async function pgSettings(){
   $('[name=einvoice_enabled]').onchange=e=>{$('#eiBox').hidden=!e.target.checked};
   const pick=c=>{$('[name=accent]').value=c;applyAccent(c);$$('#sw button').forEach(b=>b.classList.toggle('on',b.dataset.c===c))};
   $$('#sw button').forEach(b=>b.onclick=()=>pick(b.dataset.c));
+  $$('#stSet [data-style]').forEach(b=>b.onclick=()=>{$('[name=doc_style]').value=b.dataset.style;$$('#stSet [data-style]').forEach(x=>x.classList.toggle('on',x===b))});
   $('#customC').oninput=e=>pick(e.target.value);
   $$('[data-smtp]').forEach(b=>b.onclick=()=>{const [h,p]=b.dataset.smtp.split('|');$('[name=smtp_host]').value=h;$('[name=smtp_port]').value=p;$('[name=smtp_user]').focus()});
   const collect=()=>{const f=formData($('#setForm'));f.logo=logo;f.einvoice_enabled=f.einvoice_enabled?'1':'0';return f};
@@ -5198,7 +5297,7 @@ function restoreBackup(hasData){
 
 /* ------------------------------------------------------------------ lock screen */
 function renderLock(st){
-  $('#root').innerHTML=`<div class="ob"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>Welcome back</h2><p>${esc((st&&st.company_name)||S.company_name||'Eazy Invoice')} is locked.</p>
+  $('#root').innerHTML=`<div class="lock"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>Welcome back</h2><p>${esc((st&&st.company_name)||S.company_name||'Eazy Invoice')} is locked.</p>
     <form id="lf" style="display:flex;flex-direction:column;gap:12px"><input class="in" type="password" id="pw" placeholder="Password" autofocus style="height:46px;text-align:center;font-size:15px">
     <button class="btn primary" style="height:46px">${ic('lock',16)} Unlock</button></form>
     <div id="lockCos"></div></div></div>`;
@@ -5214,15 +5313,17 @@ function renderLock(st){
 // Only the business name is needed to start. Everything else has sensible defaults and is asked for later,
 // at the moment it matters (the "Get started" checklist on the dashboard).
 function renderOnboarding(st){
-  const o={company_name:'',logo:'',currency:'MYR',currency_symbol:'RM',lang:LANG};
+  const o={company_name:'',company_address:'',company_phone:'',company_email:'',logo:'',currency:'MYR',currency_symbol:'RM',doc_style:'classic',accent:'#035e57',lang:LANG};
+  applyAccent(o.accent);
   const adding=!!(st&&st.companies>1);  // a company added next to existing ones
   let found=[],shortcutDone=false;  // found = company data kept after a delete or a reset (can be brought back)
-  api('GET','/api/found-data').then(d=>{found=d.found||[];if(found.length&&step===0){const v=$('#obName');if(v)o.company_name=v.value;draw()}}).catch(()=>{});
+  api('GET','/api/found-data').then(d=>{found=d.found||[];if(found.length&&step===0)draw()}).catch(()=>{});
   const foundBox=()=>found.length?`<div class="found"><div class="found-h">${ic('db',16)}<div><b>Earlier data found on this computer</b><span>Bring a company back with all its invoices and customers, or start fresh below.</span></div></div>
       ${found.map(f=>`<div class="found-r"><div class="co-n"><b data-raw>${esc(f.name)}</b><small>${f.invoices} invoices · ${f.customers} customers · kept ${esc(f.date)}${f.has_password?' · Password protected':''}</small></div>
         <button type="button" class="btn sm primary" data-found="${esc(f.folder)}">${ic('undo',14)} Bring back</button></div>`).join('')}</div>`:'';
   let step=0;
-  const preview=()=>`<div class="ob-prev"><div class="pv-top"><div>${o.logo?`<img src="${o.logo}" alt="">`:''}<b>${esc(o.company_name)||'<span class="muted">Your business name</span>'}</b><small>Address · phone · e-mail</small></div>
+  const contact=()=>[o.company_address.replace(/\s*\n\s*/g,', ').trim(),o.company_phone.trim(),o.company_email.trim()].filter(Boolean).join(' · ');
+  const preview=()=>`<div class="ob-prev pv-${o.doc_style}"><div class="pv-top"><div>${o.logo?`<img src="${o.logo}" alt="">`:''}<b>${esc(o.company_name)||'<span class="muted">Your business name</span>'}</b>${contact()?`<small data-raw>${esc(contact())}</small>`:'<small>Address · phone · e-mail</small>'}</div>
       <div class="pv-title">INVOICE<small># INV-0001</small></div></div>
       <div class="pv-lines"><i style="width:70%"></i><i style="width:52%"></i><i style="width:60%"></i></div>
       <div class="pv-total"><span>Total</span><b>${esc(o.currency_symbol)} 1,250.00</b></div></div>`;
@@ -5231,12 +5332,18 @@ function renderOnboarding(st){
         ${adding?'':`<div class="lang-pick" data-raw>${LANGS.map(l=>`<button type="button" data-lang="${l[0]}" class="${l[0]===o.lang?'on':''}">${l[1]}</button>`).join('')}</div>`}
         ${foundBox()}
         <h2>${adding?'Add a new company':"Let's make your first invoice"}</h2>
-        <p class="lead">${adding?'It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.':"Start with your business name. That's all — you can add the rest later, when you need it."}</p>
-        ${field('Business name','company_name',o.company_name,{req:1,ph:'e.g. Maju Trading',attrs:'autocomplete="organization" id="obName"'})}
+        <p class="lead">${adding?'It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.':"These details appear on every invoice. Only the name is required — you can change everything later in Settings."}</p>
+        ${field('Business name','company_name',o.company_name,{req:1,ph:'e.g. Maju Trading',attrs:'autocomplete="organization" id="obName" data-ob'})}
+        ${field('Address','company_address',o.company_address,{type:'textarea',ph:'Street, postcode, city',attrs:'rows="2" data-ob'})}
+        <div class="row c2">${field('Phone','company_phone',o.company_phone,{type:'tel',ph:'e.g. 012-345 6789',attrs:'autocomplete="tel" data-ob'})}${field('E-mail','company_email',o.company_email,{type:'email',ph:'you@business.com',attrs:'autocomplete="email" data-ob'})}</div>
         <div class="row c2" style="align-items:start">
           <div class="f"><label>Logo <span class="muted" style="font-weight:400">(optional)</span></label><div class="logo-drop"><div class="prev" id="obPrev">${o.logo?`<img src="${o.logo}">`:ic('image',22)}</div>
             <label class="btn sm" style="cursor:pointer">${ic('image',14)} ${o.logo?'Change':'Upload'}<input type="file" accept="image/*" id="obLogo" hidden></label></div></div>
           <div class="f"><label>Currency</label>${currencySelect(o.currency)}</div>
+        </div>
+        <div class="row c2" style="align-items:start">
+          <div class="f"><label>Invoice style</label>${styleCards(o.doc_style)}</div>
+          <div class="f"><label>Colour</label><div class="swatches" id="obSw">${ACCENTS.map(c=>`<button type="button" data-c="${c}" style="background:${c}" class="${c===o.accent?'on':''}" title="${c}"></button>`).join('')}</div></div>
         </div>
         ${preview()}
         <button type="button" class="linkish" id="obRestore">${ic('undo',14)} Moving from another computer? Restore a backup instead</button>`
@@ -5266,11 +5373,15 @@ function renderOnboarding(st){
     const cx=$('#obCancel');if(cx)cx.onclick=async()=>{let prev=sessionStorage.getItem('ezPrevCo');
       try{if(!prev){const d=await api('GET','/api/companies');const c=d.companies.find(c=>c.onboarded&&!c.active);prev=c&&c.id}
         if(prev)await switchCompany(prev)}catch(e){fail(e)}};
-    $$('[data-lang]').forEach(b=>b.onclick=()=>{const v=$('#obName');if(v)o.company_name=v.value;o.lang=b.dataset.lang;setLang(o.lang);draw()});
-    const nm=$('#obName');if(nm){setTimeout(()=>nm.focus(),40);nm.oninput=()=>{o.company_name=nm.value;$('.ob-prev').outerHTML=preview()};
+    $$('[data-lang]').forEach(b=>b.onclick=()=>{o.lang=b.dataset.lang;setLang(o.lang);draw()});
+    const rp=()=>{const p=$('.ob-prev');if(p)p.outerHTML=preview()};
+    $$('[data-ob]').forEach(i=>i.oninput=()=>{o[i.name]=i.value;rp()});
+    $$('[data-style]').forEach(b=>b.onclick=()=>{o.doc_style=b.dataset.style;$$('[data-style]').forEach(x=>x.classList.toggle('on',x===b));rp()});
+    $$('#obSw button').forEach(b=>b.onclick=()=>{o.accent=b.dataset.c;applyAccent(o.accent);$$('#obSw button').forEach(x=>x.classList.toggle('on',x===b))});
+    const nm=$('#obName');if(nm){setTimeout(()=>nm.focus(),40);
       nm.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#obNext').click()}}}
     const lg=$('#obLogo');if(lg)lg.onchange=async e=>{try{o.logo=await readLogo(e.target.files[0]);draw()}catch(err){fail(err)}};
-    const cur=$('[name=currency]');if(cur)cur.onchange=()=>{o.currency=cur.value;o.currency_symbol=cur.selectedOptions[0].dataset.sym||cur.value;$('.ob-prev').outerHTML=preview()};
+    const cur=$('[name=currency]');if(cur)cur.onchange=()=>{o.currency=cur.value;o.currency_symbol=cur.selectedOptions[0].dataset.sym||cur.value;rp()};
     const dash=$('#obDash');if(dash)dash.onclick=()=>{location.hash='#/dashboard';boot()};
     $('#obNext').onclick=async e=>{
       if(step===1){location.hash='#/invoices/new';return boot()}
@@ -5660,6 +5771,13 @@ Object.assign(TR.ms,{
 "Documents & messages to customers": "Dokumen & mesej kepada pelanggan",
 "Invoices, receipts, delivery orders, WhatsApp and e-mail messages.": "Invois, resit, nota penghantaran, mesej WhatsApp dan e-mel.",
 "Appearance": "Penampilan",
+"These details appear on every invoice. Only the name is required — you can change everything later in Settings.": "Butiran ini dipaparkan pada setiap invois. Hanya nama yang wajib — semuanya boleh diubah kemudian di Tetapan.",
+"Invoice style": "Gaya invois",
+"Colour": "Warna",
+"Classic": "Klasik",
+"Minimal": "Minimalis",
+"Bold": "Menonjol",
+"Invoice style and accent colour for the app and your documents.": "Gaya invois dan warna utama untuk aplikasi dan dokumen anda.",
 "Accent colour for the app and your documents.": "Warna utama untuk aplikasi dan dokumen anda.",
 "Custom": "Pilihan sendiri",
 "Save settings": "Simpan tetapan",
@@ -6184,6 +6302,13 @@ Object.assign(TR.zh,{
 "Documents & messages to customers": "单据及发给客户的信息",
 "Invoices, receipts, delivery orders, WhatsApp and e-mail messages.": "发票、收据、送货单，以及 WhatsApp 和电邮信息。",
 "Appearance": "外观",
+"These details appear on every invoice. Only the name is required — you can change everything later in Settings.": "这些资料会显示在每张发票上。只有商家名称必填，其余以后都可以在设置里修改。",
+"Invoice style": "发票风格",
+"Colour": "颜色",
+"Classic": "经典",
+"Minimal": "简约",
+"Bold": "醒目",
+"Invoice style and accent colour for the app and your documents.": "发票风格，以及软件和单据的主题色。",
 "Accent colour for the app and your documents.": "软件和单据的主题色。",
 "Custom": "自定义",
 "Save settings": "保存设置",
