@@ -36,7 +36,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -1339,7 +1339,8 @@ def version_tuple(v):
 
 
 def fetch_manifest():
-    """latest.json = {"version": "2.0.1", "url": "https://…/Eazy-Invoice.exe", "sha256": "…", "notes": "…"}"""
+    """latest.json = {"version": "2.0.1", "url": "https://…/Eazy-Invoice.exe", "sha256": "…", "notes": "…",
+    "notes_i18n": {"zh": "…", "ms": "…"}}  (notes_i18n is optional; "notes" is English)"""
     if not UPDATE_URL:
         raise ApiError("Updates are turned off in this copy.")
     req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": f"EazyInvoice/{APP_VERSION}", "Cache-Control": "no-cache"})
@@ -1359,7 +1360,9 @@ def check_update(force=False):
     if cached and not force and time.time() - cached["at"] < 6 * 3600:
         return cached["info"]
     m = fetch_manifest()
-    info = {"current": APP_VERSION, "latest": m["version"], "notes": str(m.get("notes") or "")[:4000],
+    i18n = m.get("notes_i18n") if isinstance(m.get("notes_i18n"), dict) else {}
+    notes = i18n.get(get_settings().get("lang")) or m.get("notes") or ""  # user's language, else English
+    info = {"current": APP_VERSION, "latest": m["version"], "notes": str(notes)[:4000],
             "available": version_tuple(m["version"]) > version_tuple(APP_VERSION),
             "can_install": FROZEN and os.name == "nt", "releases_page": RELEASES_PAGE}
     STATE["update"] = {"at": time.time(), "info": info, "manifest": m}
