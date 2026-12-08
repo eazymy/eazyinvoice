@@ -16,7 +16,8 @@ their app language, and English when there is none for it.
 - Statement of account: from Customers, send a customer one PDF with all their unpaid invoices and the total owed
 - Sending is now by e-mail only (the WhatsApp option is removed: WhatsApp cannot attach the PDF by itself). Set up
   e-mail in Settings to send with the PDF attached automatically
-- Feedback button (bottom-left): report a problem or suggest an idea. Only your message and the app version are sent
+- Feedback button (bottom-left): report a problem or suggest an idea, by e-mail to support@eazy.my or on GitHub. Only your message and the app version are sent
+- Under the logo it now says "Made by eazy.my": click it to e-mail support@eazy.my
 - Fixed: the bottom-left version line now fits on one line; the table headings on the invoice preview line up
 
 ### 中文
@@ -25,7 +26,8 @@ their app language, and English when there is none for it.
 - 首页新增"今天要做的事"：逾期的发票、3 天内到期的发票、快过期的报价单、还没发送的草稿，每一项都有"提醒 / 跟进 / 发送"按钮
 - 客户对账单：在"客户"页面，把某位客户所有未付的发票和总欠款整理成一张 PDF 发给他
 - 发送改为只用电邮（拿掉了 WhatsApp：WhatsApp 无法自动附上 PDF）。在设置里设好电邮，发送时会自动附上 PDF
-- 左下角新增"意见反馈"：报告问题或提建议。只会发送你写的内容和软件版本
+- 左下角新增"意见反馈"：用电邮（support@eazy.my）或 GitHub 报告问题、提建议。只会发送你写的内容和软件版本
+- Logo 下面改成"Made by eazy.my"，点一下就能发电邮到 support@eazy.my
 - 修正：左下角的版本信息一行就能显示完；发票预览的表头对齐了
 
 ## 2.2.0

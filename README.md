@@ -37,7 +37,7 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **Several companies** | Switch from the bottom-left corner. Each company has its own invoices, customers, numbering, settings and password |
 | **Safe data** | One SQLite file per company in your user folder, a daily automatic backup, plus backup and restore |
 | **Updates** | Checks GitHub for new versions; installs and restarts by itself (data is backed up first) |
-| **Feedback** | Bottom-left button: opens a pre-filled GitHub issue (e-mail can be switched on in `FEEDBACK_EMAIL`) |
+| **Feedback** | Bottom-left button: opens a pre-filled GitHub issue (or e-mail to support@eazy.my, set in `FEEDBACK_EMAIL`) |
 | **Privacy** | Runs only on your computer. Optional password lock |
 | **Tray** | Closing the window keeps it ready next to the clock; right-click → Quit |
 
