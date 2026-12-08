@@ -8,18 +8,25 @@ their app language, and English when there is none for it.
 
 ## 2.3.0
 
-- Quotations: send a price before the work (QT-0001…), as a PDF by WhatsApp or e-mail. When the customer agrees,
-  "Convert to invoice" copies it into a new draft invoice in one click
-- Each quotation shows its status: waiting for reply, accepted, declined, expired or invoiced
+- Quotations: send a price before the work (QT-0001…). When the customer agrees, "Convert to invoice" copies it
+  into a new draft invoice in one click. Each quotation shows its status: waiting for reply, accepted, declined,
+  expired or invoiced
+- "To do today" on the dashboard: overdue invoices, invoices due in the next 3 days, quotations about to expire and
+  drafts not sent yet, each with a Remind / Follow up / Send button
+- Statement of account: from Customers, send a customer one PDF with all their unpaid invoices and the total owed
+- Sending is now by e-mail only (the WhatsApp option is removed: WhatsApp cannot attach the PDF by itself). Set up
+  e-mail in Settings to send with the PDF attached automatically
 - Feedback button (bottom-left): report a problem or suggest an idea. Only your message and the app version are sent
-- The bottom-left version line is shorter so it fits on one line
+- Fixed: the bottom-left version line now fits on one line; the table headings on the invoice preview line up
 
 ### 中文
 
-- 报价单：开工前先把价格发给客户（QT-0001…），可以用 WhatsApp 或电邮发 PDF。客户同意后，点"转成发票"，一键生成草稿发票
-- 每张报价单都显示状态：等待回复、已接受、已拒绝、已过期、已开发票
+- 报价单：开工前先把价格发给客户（QT-0001…）。客户同意后，点"转成发票"，一键生成草稿发票。每张报价单都显示状态：等待回复、已接受、已拒绝、已过期、已开发票
+- 首页新增"今天要做的事"：逾期的发票、3 天内到期的发票、快过期的报价单、还没发送的草稿，每一项都有"提醒 / 跟进 / 发送"按钮
+- 客户对账单：在"客户"页面，把某位客户所有未付的发票和总欠款整理成一张 PDF 发给他
+- 发送改为只用电邮（拿掉了 WhatsApp：WhatsApp 无法自动附上 PDF）。在设置里设好电邮，发送时会自动附上 PDF
 - 左下角新增"意见反馈"：报告问题或提建议。只会发送你写的内容和软件版本
-- 左下角的版本信息改短了，一行就能显示完
+- 修正：左下角的版本信息一行就能显示完；发票预览的表头对齐了
 
 ## 2.2.0
 
