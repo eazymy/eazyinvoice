@@ -1,0 +1,121 @@
+<p align="center"><img src="eazy-invoice-logo.png" width="96" alt="Eazy Invoice logo"></p>
+
+<h1 align="center">Eazy Invoice</h1>
+
+<p align="center"><b>Simple invoicing for small businesses. 🇲🇾 Made for Malaysia.</b><br>
+English · Bahasa Melayu · 中文 &nbsp;|&nbsp; Free &amp; open source (MIT) &nbsp;|&nbsp; Works offline, no account needed</p>
+
+---
+
+Most invoicing apps are built for accountants. Eazy Invoice is built for the shop owner, the freelancer and the
+small trading company who just need to bill a customer and get paid. A new user only types a business name and is
+making the first invoice a minute later. A short checklist on the dashboard shows what to do next.
+
+## Made for Malaysia
+
+- **RM, SST and local formats** by default (RM 1,234.56, `012-345 6789` phone numbers)
+- **WhatsApp sending.** Local numbers get the +60 country code automatically, and the message is written for you
+- **DuitNow / bank details** printed on every invoice and added to every message
+- **LHDN e-Invoice preparation.** An optional switch adds the fields MyInvois asks for (TIN, BRN / MyKad, SST no.,
+  MSIC, classification codes) and shows a checklist of what is still missing. *Eazy Invoice does not submit to MyInvois.*
+- **Three languages.** The app screens and your documents each have their own language setting, so you can use the
+  app in 中文 and send English invoices
+
+## Features
+
+| | |
+|---|---|
+| **Invoices** | Discounts, SST/tax, payment terms, notes, duplicate, void, PAID stamp |
+| **Receipts** | Created automatically for every payment (RCT-0001…), ready to send as a PDF |
+| **Delivery orders** | One click from any invoice: no prices, with signature boxes |
+| **Send** | WhatsApp (message + PDF) or e-mail (sent directly with the PDF attached, or through your e-mail app) |
+| **Reminders** | Overdue and part-paid invoices get a polite reminder message instead |
+| **Dashboard & reports** | Outstanding, overdue, received, top customers and items, payments by method |
+| **Export** | Invoices, invoice lines, payments and customers to Excel (CSV) |
+| **Safe data** | One SQLite file in your user folder, a daily automatic backup, plus backup and restore |
+| **Updates** | Checks GitHub for new versions; installs and restarts by itself (data is backed up first) |
+| **Privacy** | Runs only on your computer. Optional password lock |
+
+## Get started
+
+**Windows:** download `Eazy-Invoice.exe` from the [latest release](https://github.com/eazymy/eazyinvoice/releases/latest) and double-click it.
+
+**From source (any OS):**
+
+```bash
+pip install fpdf2 pillow pywebview   # all optional: PDFs and the native window
+python eazy_invoice.py
+```
+
+The app opens in its own window (pywebview + Microsoft Edge WebView2, built into Windows 10/11). Closing the window
+quits the app. Without pywebview it opens in the browser instead, at `http://127.0.0.1:8765`.
+Your data is saved in `%APPDATA%\EazyInvoice` (Windows) or `~/.eazy-invoice`. Moving or replacing the app never touches it.
+
+Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--browser` (use the browser instead of the window) · `--no-browser` (server only)
+
+> Coming from **Tommy Invoice**? Your data is copied over automatically the first time Eazy Invoice starts.
+
+## Building the Windows app
+
+```powershell
+python -m pip install pyinstaller pillow fpdf2 pywebview
+powershell -ExecutionPolicy Bypass -File build-tools\build.ps1
+```
+
+The result is `dist\Eazy Invoice.exe`, a single file.
+
+## Releasing an update
+
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) on a Windows machine, so nothing has to be
+built locally. Every push to `main` also builds the app and opens it once as a check; the exe is attached to the
+workflow run as an artifact.
+
+1. Raise `APP_VERSION` at the top of `eazy_invoice.py` (for example `2.0.1`) and push the change.
+2. Create a tag with the same version, written like `v2.0.1`. The tag message becomes the "What's new" text that users see:
+   ```bash
+   git tag -a v2.0.1 -m "What's new in this version"
+   git push origin v2.0.1
+   ```
+   You can also do this on GitHub: **Releases → Draft a new release → choose a tag → v2.0.1**.
+3. The workflow builds `Eazy-Invoice.exe`, writes `latest.json` (version, download link, SHA-256) and publishes the release.
+
+Every installed copy checks `releases/latest/download/latest.json`. When it finds a newer version it offers to update,
+downloads the new exe, verifies the SHA-256, backs up the data, swaps the file and restarts.
+
+To release by hand instead: run `build.ps1`, then `python build-tools\make_release.py "notes"`, and upload
+`dist\release\Eazy-Invoice.exe` and `dist\release\latest.json` to a release tagged `vX.Y.Z`.
+
+Forks: change `UPDATE_REPO` in `eazy_invoice.py`, or set `EAZY_UPDATE_URL` to your own `latest.json`
+(set it to an empty value to turn updates off).
+
+## Translations
+
+All screen text is written in English inside `eazy_invoice.py`. Malay and Chinese come from the tables at the end of
+the script (`TR.ms`, `TR.zh`, plus patterns for text with numbers). Document wording is in `DOC_TEXT`, and messages to
+customers are in `SHARE_TEXT`. Improvements from native speakers are very welcome.
+
+## Project layout
+
+```
+eazy_invoice.py            the whole app (server, PDFs, interface), Python standard library + fpdf2 + pywebview
+.github/workflows/         Windows build check on every push; builds and publishes releases for v* tags
+eazy-invoice-logo.svg/png  logo
+build-tools/               icon, version file, PyInstaller build, release script
+```
+
+## License
+
+[MIT](LICENSE). Free to use, change and share, including for commercial work.
+
+---
+
+### 中文简介
+
+Eazy Invoice 是专为马来西亚小商家设计的免费开源发票软件，支持中文、英文和马来文。只要输入商家名称就能开始开发票，
+支持收据、送货单、WhatsApp / 电邮发送、SST，以及 LHDN 电子发票所需资料的整理。资料只保存在您自己的电脑，不需要注册账号。
+
+### Ringkasan Bahasa Melayu
+
+Eazy Invoice ialah perisian invois percuma dan sumber terbuka untuk perniagaan kecil di Malaysia, dalam Bahasa Melayu,
+English dan 中文. Masukkan nama perniagaan dan terus buat invois. Ia menyokong resit, nota penghantaran, penghantaran
+melalui WhatsApp / e-mel, SST, dan penyediaan butiran e-Invois LHDN. Data disimpan dalam komputer anda sahaja, tanpa akaun.

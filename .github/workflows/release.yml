@@ -1,0 +1,82 @@
+# Windows build check on every push to main and every pull request.
+# For a version tag (v2.0.1, …) it also publishes a GitHub release with Eazy-Invoice.exe and latest.json;
+# installed copies of Eazy Invoice find the new version through latest.json and update themselves.
+name: Build & release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip pyinstaller pillow fpdf2 pywebview
+
+      - name: Check the tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path eazy_invoice.py -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} does not match APP_VERSION $v in eazy_invoice.py" }
+
+      - name: Smoke test (from source)
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke-src.json"
+          $p = Start-Process python -ArgumentList "eazy_invoice.py","--smoke-test",$out,"--data-dir","$env:RUNNER_TEMP\data-src","--port","8898" -PassThru -NoNewWindow
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Smoke test timed out" }
+          Get-Content $out
+          if (-not (Get-Content $out -Raw | ConvertFrom-Json).ok) { throw "Smoke test failed" }
+
+      - name: Build Eazy Invoice.exe
+        shell: pwsh
+        run: ./build-tools/build.ps1
+
+      - name: Smoke test (built app)
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\smoke-exe.json"
+          $p = Start-Process "dist\Eazy Invoice.exe" -ArgumentList "--smoke-test",$out,"--data-dir","$env:RUNNER_TEMP\data-exe","--port","8899" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "Smoke test timed out" }
+          Get-Content $out
+          if (-not (Get-Content $out -Raw | ConvertFrom-Json).ok) { throw "Smoke test failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Eazy-Invoice-exe
+          path: dist/Eazy Invoice.exe
+
+      - name: Release notes from the tag message
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          git fetch --force --tags
+          $notes = (git for-each-ref "refs/tags/${{ github.ref_name }}" --format="%(contents)") -join "`n"
+          if (-not $notes.Trim()) { $notes = "Eazy Invoice ${{ github.ref_name }}" }
+          Set-Content -Path notes.txt -Value $notes.Trim() -Encoding utf8
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python build-tools/make_release.py "$(Get-Content notes.txt -Raw)"
+          gh release create "${{ github.ref_name }}" dist/release/Eazy-Invoice.exe dist/release/latest.json `
+            --title "Eazy Invoice ${{ github.ref_name }}" --notes-file notes.txt

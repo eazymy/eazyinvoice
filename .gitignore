@@ -1,0 +1,18 @@
+# build output
+dist/
+build-tools/_work/
+build-tools/_next/
+build-tools/*.ico
+build-tools/eazy-invoice-logo.png
+build-tools/version.txt
+*.spec
+__pycache__/
+*.pyc
+# never commit business data
+*.db
+*.db-journal
+*.download
+*.old
+# old app (renamed to Eazy Invoice)
+tommy_invoice.py
+tommy-invoice-logo.*
