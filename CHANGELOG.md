@@ -6,6 +6,24 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.2.0
+
+- Every company now has a Delete button (Settings > Companies), including the one you are using and your only one
+- Reset Eazy Invoice (Settings): start again like a new install. Nothing is erased: on the set-up screen the app
+  finds the earlier data and offers to bring each company back
+- Add a desktop shortcut after setting up, or for any company in Settings > Companies. A company's shortcut opens
+  that company directly
+- Fixed: an error message when adding a company from the Settings page
+- Fixed: after updating from this version on, Windows no longer shows "Failed to remove temporary directory"
+
+### 中文
+
+- 每家公司都有"删除"按钮（设置 → 公司），包括正在使用的公司和唯一的一家公司
+- 重置 Eazy Invoice（设置）：像刚安装时一样重新开始。资料不会被删掉，设置页面会找到以前的资料，并询问要不要导入回来
+- 完成设置后可以在桌面添加快捷方式，也可以在"设置 → 公司"为任何一家公司添加。公司的快捷方式会直接打开那家公司
+- 修正：在设置页面添加公司时出现的错误提示
+- 修正：从这个版本以后的更新，Windows 不会再弹出 "Failed to remove temporary directory"
+
 ## 2.1.0
 
 - Several companies in one app: switch from the bottom-left corner. Each company has its own invoices, customers,

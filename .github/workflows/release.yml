@@ -68,6 +68,29 @@ jobs:
           Get-Content $out
           if (-not (Get-Content $out -Raw | ConvertFrom-Json).ok) { throw "Smoke test failed" }
 
+      - name: Restart check (restart like an update; no temp folder may be left behind)
+        shell: pwsh
+        run: |
+          $out = "$env:RUNNER_TEMP\restart.json"
+          Start-Process "dist\Eazy Invoice.exe" -ArgumentList "--smoke-restart",$out,"--data-dir","$env:RUNNER_TEMP\data-restart","--port","8897"
+          $done = $false
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep 2
+            if (Test-Path $out) {
+              $j = Get-Content $out -Raw | ConvertFrom-Json
+              if ($j.child_mei -and -not (Get-Process -Id $j.child_pid -ErrorAction SilentlyContinue)) { $done = $true; break }
+            }
+          }
+          Start-Sleep 8
+          Get-Content $out -ErrorAction SilentlyContinue
+          $j = Get-Content $out -Raw | ConvertFrom-Json
+          $left = @($j.parent_mei, $j.child_mei) | Where-Object { $_ -and (Test-Path $_) }
+          Get-Process | Where-Object { $_.ProcessName -like "Eazy Invoice*" } | Stop-Process -Force -ErrorAction SilentlyContinue
+          if (-not $done) { throw "Restart check did not finish" }
+          if ($j.parent_mei -eq $j.child_mei) { throw "The restarted copy reused the old temp folder" }
+          if ($left) { throw "Temp folder left behind: $left" }
+          Write-Host "OK: each copy used its own temp folder and both were removed"
+
       - uses: actions/upload-artifact@v4
         with:
           name: Eazy-Invoice-exe

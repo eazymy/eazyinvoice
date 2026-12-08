@@ -55,6 +55,9 @@ keeps it running in the system tray next to the clock; right-click the tray icon
 Your data is saved in `%APPDATA%\EazyInvoice` (Windows) or `~/.eazy-invoice`. Moving or replacing the app never touches it.
 The first company is `eazy_invoice.db` there; companies added later are in `companies\<id>\`. Deleting a company
 (confirm, then type its name, plus its password if it has one) moves its files to `deleted-companies\`; nothing is erased.
+**Settings > Reset Eazy Invoice** (confirm, then type RESET) moves every company there and starts like a new install;
+the set-up screen then lists that data and can bring each company back. On Windows, a desktop shortcut can be added
+for each company (it starts the app with `--company <id>`).
 
 Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--browser` (use the browser instead of the window) · `--no-browser` (server only)
 
