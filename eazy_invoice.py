@@ -2359,14 +2359,20 @@ TRAY_TEXT = {
 
 
 def tray_image(size=64):
+    """The app logo (same shapes as eazy-invoice-logo.svg / build-tools/make_icon.py), drawn big then scaled down."""
     from PIL import Image, ImageDraw
-    k = size / 100
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    ss = size * 8
+    k = ss / 100
+    tf = lambda pts: [(x * k, y * k) for x, y in pts]
+    img = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-    d.polygon([(x * k, y * k) for x, y in [(18, 10), (64, 10), (82, 28), (82, 30), (40, 30), (40, 42), (72, 42), (72, 58),
-                                           (40, 58), (40, 70), (82, 70), (82, 90), (18, 90)]], fill=_rgb(get_settings().get("accent")) + (255,))
-    d.polygon([(x * k, y * k) for x, y in [(61.5, 14.5), (73.5, 26.5), (61.5, 26.5)]], fill=(0, 0, 0, 0))
-    return img
+    d.rounded_rectangle([0, 0, ss - 1, ss - 1], radius=31 * k, fill=(2, 90, 93, 255))
+    d.polygon(tf([(24, 26), (73.6, 26), (73.6, 34.3), (81.8, 34.3), (63, 62.9), (82, 62.9), (82, 72.1), (46.4, 72.1),
+                  (70, 34.3), (26.6, 34.3), (26.6, 44.5), (47.5, 44.5), (47.5, 52.5), (26.6, 52.5), (26.6, 62.9),
+                  (48.4, 62.9), (43.1, 72.1), (24, 72.1), (18, 66.1), (18, 32)]), fill=(255, 255, 255, 255))
+    d.rounded_rectangle([18 * k, 26 * k, 26.6 * k, 72.1 * k], radius=6 * k, fill=(255, 255, 255, 255))
+    d.polygon(tf([(73.6, 26), (81.8, 34.3), (73.6, 34.3)]), fill=(111, 236, 176, 255))
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def start_tray():
@@ -2582,7 +2588,7 @@ def main():
 APP_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Eazy Invoice</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='%23035e57'%3E%3Cpath fill-rule='evenodd' d='M18 10H64L82 28V30H40V42H72V58H40V70H82V90H18Z M61.5 14.5L73.5 26.5H61.5Z'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='31' fill='%23025a5d'/%3E%3Cpath fill='%23fff' d='M24 26H73.6V34.3H81.8L63 62.9H82V72.1H46.4L70 34.3H26.6V44.5H47.5V52.5H26.6V62.9H48.4L43.1 72.1H24A6 6 0 0 1 18 66.1V32A6 6 0 0 1 24 26Z'/%3E%3Cpath fill='%236fecb0' d='M73.6 26L81.8 34.3H73.6Z'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
@@ -2825,7 +2831,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .ob-side{background:linear-gradient(160deg,var(--accent),color-mix(in srgb,var(--accent) 50%,#1e1b4b));color:#fff;padding:36px 32px;display:flex;flex-direction:column;position:relative;overflow:hidden}
 .ob-side::after{content:"";position:absolute;width:340px;height:340px;border-radius:50%;background:rgba(255,255,255,.07);right:-140px;bottom:-120px}
 .ob-side::before{content:"";position:absolute;width:200px;height:200px;border-radius:50%;background:rgba(255,255,255,.06);left:-80px;top:40%}
-.ob-side .logo-mark{color:#fff}
+.ob-side .logo-mark{border-radius:31%;box-shadow:0 0 0 1.5px rgba(255,255,255,.4)}
 .ob-steps{margin-top:44px;display:flex;flex-direction:column;gap:6px;position:relative;z-index:1}
 .ob-steps div{display:flex;align-items:center;gap:12px;padding:9px 0;opacity:.6;font-weight:500;transition:.2s}
 .ob-steps div.on{opacity:1;font-weight:700}
@@ -2986,8 +2992,8 @@ const ICONS={
  sheet:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>',
  cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
 };
-// Eazy Invoice logo (vector, transparent background; colour follows CSS `color`)
-const LOGO='<svg viewBox="0 0 100 100" fill="currentColor" aria-label="Eazy Invoice"><path fill-rule="evenodd" d="M18 10H64L82 28V30H40V42H72V58H40V70H82V90H18Z M61.5 14.5L73.5 26.5H61.5Z"/></svg>';
+// Eazy Invoice logo (vector, same as eazy-invoice-logo.svg)
+const LOGO='<svg viewBox="0 0 100 100" aria-label="Eazy Invoice"><rect width="100" height="100" rx="31" fill="#025a5d"/><path fill="#fff" d="M24 26H73.6V34.3H81.8L63 62.9H82V72.1H46.4L70 34.3H26.6V44.5H47.5V52.5H26.6V62.9H48.4L43.1 72.1H24A6 6 0 0 1 18 66.1V32A6 6 0 0 1 24 26Z"/><path fill="#6fecb0" d="M73.6 26L81.8 34.3H73.6Z"/></svg>';
 const ic=(n,s=18)=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n]||''}</svg>`;
 const $=(s,r=document)=>r.querySelector(s);
 const $$=(s,r=document)=>[...r.querySelectorAll(s)];
