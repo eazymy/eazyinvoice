@@ -35,6 +35,7 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **Safe data** | One SQLite file in your user folder, a daily automatic backup, plus backup and restore |
 | **Updates** | Checks GitHub for new versions; installs and restarts by itself (data is backed up first) |
 | **Privacy** | Runs only on your computer. Optional password lock |
+| **Tray** | Closing the window keeps it ready next to the clock; right-click → Quit |
 
 ## Get started
 
@@ -43,12 +44,13 @@ making the first invoice a minute later. A short checklist on the dashboard show
 **From source (any OS):**
 
 ```bash
-pip install fpdf2 pillow pywebview   # all optional: PDFs and the native window
+pip install fpdf2 pillow pywebview pystray   # all optional: PDFs, native window, tray icon
 python eazy_invoice.py
 ```
 
 The app opens in its own window (pywebview + Microsoft Edge WebView2, built into Windows 10/11). Closing the window
-quits the app. Without pywebview it opens in the browser instead, at `http://127.0.0.1:8765`.
+keeps it running in the system tray next to the clock; right-click the tray icon and choose **Quit** to close it
+(this can be switched off in Settings). Without pywebview it opens in the browser instead, at `http://127.0.0.1:8765`.
 Your data is saved in `%APPDATA%\EazyInvoice` (Windows) or `~/.eazy-invoice`. Moving or replacing the app never touches it.
 
 Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--browser` (use the browser instead of the window) · `--no-browser` (server only)
@@ -58,7 +60,7 @@ Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--brows
 ## Building the Windows app
 
 ```powershell
-python -m pip install pyinstaller pillow fpdf2 pywebview
+python -m pip install pyinstaller pillow fpdf2 pywebview pystray
 powershell -ExecutionPolicy Bypass -File build-tools\build.ps1
 ```
 

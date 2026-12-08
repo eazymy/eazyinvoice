@@ -1,5 +1,5 @@
 # Builds "Eazy Invoice.exe" into the dist folder.
-# Needs (once):  python -m pip install pyinstaller pillow fpdf2 pywebview
+# Needs (once):  python -m pip install pyinstaller pillow fpdf2 pywebview pystray
 # Releases are normally built by GitHub Actions (.github/workflows/release.yml); see README.
 # PyInstaller logs to stderr; Windows PowerShell 5.1 would treat that as an error, so rely on exit codes.
 $ErrorActionPreference = "Continue"
@@ -18,6 +18,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed `
   --version-file "$tools\version.txt" `
   --collect-data fpdf `
   --collect-data webview `
+  --hidden-import pystray._win32 `
   --distpath "$root\dist" --workpath "$tools\_work" --specpath "$tools\_work" `
   "$root\eazy_invoice.py"
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
