@@ -1,0 +1,5072 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Eazy Invoice - a single-file, local invoicing app for small businesses.
+Open source (MIT). https://github.com/eazymy/eazyinvoice
+
+  Run:   python eazy_invoice.py        (or double-click; rename to .pyw to hide the console)
+  Data:  eazy_invoice.db (SQLite) in %APPDATA%\\EazyInvoice (Windows) or ~/.eazy-invoice
+  Needs: Python 3.8+ (standard library). PDFs are drawn with fpdf2 (pip install fpdf2 pillow);
+         without it, invoices fall back to Microsoft Edge / Chrome in headless mode.
+"""
+import csv
+import datetime
+import hashlib
+import html
+import http.server
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import smtplib
+import sqlite3
+import ssl
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+import webbrowser
+from email.message import EmailMessage
+
+APP_NAME = "Eazy Invoice"
+APP_VERSION = "2.0.0"
+APP_ID = "eazy-invoice-1"
+DEFAULT_PORT = 8765
+
+# Remote updates: the app reads latest.json from the newest GitHub release of this repository.
+# Forks: change UPDATE_REPO, or set EAZY_UPDATE_URL to your own latest.json (an empty value turns updates off).
+UPDATE_REPO = "eazymy/eazyinvoice"
+UPDATE_URL = os.environ.get("EAZY_UPDATE_URL",
+                            f"https://github.com/{UPDATE_REPO}/releases/latest/download/latest.json")
+RELEASES_PAGE = f"https://github.com/{UPDATE_REPO}/releases/latest"
+
+FROZEN = bool(getattr(sys, "frozen", False))
+# Folder the app runs from (a packaged .exe unpacks to a temp folder, so use the .exe's own folder).
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
+
+
+def _arg(name):
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return None
+
+
+def _user_dir(win_name, unix_name):
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), win_name)
+    return os.path.join(os.path.expanduser("~"), unix_name)
+
+
+def _data_dir():
+    """Data lives in one fixed per-user folder, so moving or replacing the .exe never loses it.
+    --data-dir <folder> (or EAZY_DATA_DIR) overrides it, e.g. for testing or a USB-stick setup."""
+    custom = _arg("--data-dir") or os.environ.get("EAZY_DATA_DIR") or os.environ.get("TOMMY_DATA_DIR")
+    d = os.path.abspath(custom) if custom else _user_dir("EazyInvoice", ".eazy-invoice")
+    os.makedirs(d, exist_ok=True)
+    return d, bool(custom)
+
+
+DATA_DIR, CUSTOM_DATA_DIR = _data_dir()
+DB_PATH = os.path.join(DATA_DIR, "eazy_invoice.db")
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+# Older copies of this app (it was called Tommy Invoice before 2.0) kept their data in these places.
+# On first start the newest set-up one is copied in, so nobody has to set up again.
+LEGACY_DBS = [
+    os.path.join(_user_dir("TommyInvoice", ".tommy-invoice"), "tommy_invoice.db"),  # Tommy Invoice 1.2+
+    os.path.join(APP_DIR, "eazy_invoice.db"),
+    os.path.join(APP_DIR, "tommy_invoice.db"),  # Tommy Invoice before 1.2 kept data next to the app
+]
+
+SESSIONS = set()
+PRINT_TOKENS = {}
+STATE = {"server": None, "port": DEFAULT_PORT, "last_ping": 0.0}
+
+# --------------------------------------------------------------------------- database
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS customers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, company TEXT DEFAULT '', email TEXT DEFAULT '', phone TEXT DEFAULT '',
+  address TEXT DEFAULT '', tax_id TEXT DEFAULT '', notes TEXT DEFAULT '',
+  id_type TEXT DEFAULT '', id_no TEXT DEFAULT '', sst_no TEXT DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS products (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, description TEXT DEFAULT '', unit TEXT DEFAULT '', price INTEGER DEFAULT 0,
+  class_code TEXT DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS invoices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  number TEXT NOT NULL UNIQUE,
+  customer_id INTEGER REFERENCES customers(id),
+  customer_snapshot TEXT DEFAULT '{}',
+  issue_date TEXT, due_date TEXT,
+  status TEXT DEFAULT 'draft',
+  discount_type TEXT DEFAULT 'percent', discount_value REAL DEFAULT 0,
+  tax_label TEXT DEFAULT 'Tax', tax_rate REAL DEFAULT 0,
+  notes TEXT DEFAULT '', terms TEXT DEFAULT '',
+  subtotal INTEGER DEFAULT 0, discount_total INTEGER DEFAULT 0, tax_total INTEGER DEFAULT 0,
+  total INTEGER DEFAULT 0, paid_total INTEGER DEFAULT 0,
+  payment_info TEXT, do_number TEXT DEFAULT '', sent_at TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS invoice_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  position INTEGER DEFAULT 0, description TEXT DEFAULT '', details TEXT DEFAULT '',
+  qty REAL DEFAULT 1, unit_price INTEGER DEFAULT 0, amount INTEGER DEFAULT 0,
+  class_code TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  date TEXT, amount INTEGER DEFAULT 0, method TEXT DEFAULT '', note TEXT DEFAULT '',
+  receipt_no TEXT DEFAULT '',
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+"""
+
+DEFAULT_SETTINGS = {
+    "onboarded": "0",
+    "company_name": "", "company_reg": "", "company_tax_id": "", "company_email": "",
+    "company_phone": "", "company_address": "", "company_website": "", "logo": "",
+    "currency": "MYR", "currency_symbol": "RM",
+    "invoice_prefix": "INV-", "next_number": "1", "number_padding": "4",
+    "default_due_days": "14", "tax_label": "SST", "default_tax_rate": "0",
+    "default_notes": "Thank you for your business!", "default_terms": "", "payment_info": "",
+    "accent": "#035e57",
+    # receipts & delivery orders
+    "receipt_prefix": "RCT-", "next_receipt": "1", "do_prefix": "DO-", "next_do": "1",
+    # LHDN e-Invoice preparation (fields stay hidden until einvoice_enabled = 1)
+    "einvoice_enabled": "0", "company_sst_no": "", "company_msic": "", "company_activity": "",
+    "default_class_code": "022",
+    # sending by e-mail (optional; without it the e-mail app opens instead)
+    "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from_name": "",
+    # app behaviour
+    "update_check": "1", "guide_dismissed": "0",
+    # languages: lang = the app screens, doc_lang = invoices, receipts, delivery orders and messages to customers
+    "lang": "en", "doc_lang": "en",
+    "password_hash": "", "password_salt": "",
+}
+SECRET_SETTING_KEYS = ("password_hash", "password_salt", "smtp_pass")
+PUBLIC_SETTING_KEYS = [k for k in DEFAULT_SETTINGS if k not in SECRET_SETTING_KEYS + ("onboarded",)]
+
+
+class DB:
+    def __enter__(self):
+        self.c = sqlite3.connect(DB_PATH, timeout=10)
+        self.c.row_factory = sqlite3.Row
+        self.c.execute("PRAGMA foreign_keys=ON")
+        return self.c
+
+    def __exit__(self, et, ev, tb):
+        if et is None:
+            self.c.commit()
+        else:
+            self.c.rollback()
+        self.c.close()
+
+
+# Columns added after the first release: (table, column, definition). Older databases get them on start-up.
+ADDED_COLUMNS = [
+    ("invoices", "payment_info", "TEXT"),  # 1.1; NULL = use the payment details from Settings
+    ("invoices", "do_number", "TEXT DEFAULT ''"),  # 2.0
+    ("invoices", "sent_at", "TEXT"),
+    ("customers", "id_type", "TEXT DEFAULT ''"),
+    ("customers", "id_no", "TEXT DEFAULT ''"),
+    ("customers", "sst_no", "TEXT DEFAULT ''"),
+    ("products", "class_code", "TEXT DEFAULT ''"),
+    ("invoice_items", "class_code", "TEXT DEFAULT ''"),
+    ("payments", "receipt_no", "TEXT DEFAULT ''"),
+]
+
+
+def init_db():
+    with DB() as c:
+        c.executescript(SCHEMA)
+        for table, col, ddl in ADDED_COLUMNS:
+            if col not in {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        for k, v in DEFAULT_SETTINGS.items():
+            c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (k, v))
+        # Payments recorded before receipts existed get receipt numbers, oldest first.
+        for r in c.execute("SELECT id FROM payments WHERE COALESCE(receipt_no,'')='' ORDER BY date, id").fetchall():
+            c.execute("UPDATE payments SET receipt_no=? WHERE id=?", (take_number(c, "receipt"), r["id"]))
+
+
+def copy_db(src_path, dst_path):
+    """Copy one SQLite database into another with SQLite's own backup API (safe even while in use)."""
+    src = sqlite3.connect(src_path)
+    dst = sqlite3.connect(dst_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+def db_is_ours(path):
+    """True if the file is a Tommy Invoice database. Returns (ok, onboarded)."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(16) != b"SQLite format 3\x00":
+                return False, False
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"settings", "invoices", "customers", "invoice_items"} <= tables:
+                return False, False
+            r = c.execute("SELECT value FROM settings WHERE key='onboarded'").fetchone()
+            return True, bool(r and r[0] == "1")
+        finally:
+            c.close()
+    except (OSError, sqlite3.Error):
+        return False, False
+
+
+def migrate_legacy_db():
+    """Copy data from an older install (Tommy Invoice, or a copy kept next to the app) into the data folder once.
+    The data folder is never overwritten once it holds a set-up business. The old file is left untouched
+    (a note is written beside it), so going back to the old app version still works."""
+    if CUSTOM_DATA_DIR or (os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[1]):
+        return None
+    for old in LEGACY_DBS:
+        if os.path.abspath(old) == os.path.abspath(DB_PATH) or not os.path.isfile(old):
+            continue
+        ok, onboarded = db_is_ours(old)
+        if not (ok and onboarded):
+            continue
+        copy_db(old, DB_PATH)
+        old_backups = os.path.join(os.path.dirname(old), "backups")
+        if os.path.isdir(old_backups) and old_backups != BACKUP_DIR:  # bring the daily backups along too
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            for f in os.listdir(old_backups):
+                src, dst = os.path.join(old_backups, f), os.path.join(BACKUP_DIR, f)
+                if f.endswith(".db") and not os.path.exists(dst):
+                    try:
+                        shutil.copy2(src, dst)
+                    except OSError:
+                        pass
+        try:
+            with open(old + ".MOVED-TO-EAZY-INVOICE.txt", "w", encoding="utf-8") as f:
+                f.write(f"This data was copied to {DB_PATH} on {datetime.datetime.now():%Y-%m-%d %H:%M}.\n"
+                        "Eazy Invoice uses that copy now; this old file is no longer updated.\n")
+        except OSError:
+            pass
+        return old
+    return None
+
+
+def auto_backup(keep=14):
+    """Once per day on start-up, keep a dated copy in backups/ (last `keep` days)."""
+    if not os.path.isfile(DB_PATH) or not db_is_ours(DB_PATH)[1]:
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    target = os.path.join(BACKUP_DIR, f"auto-{datetime.date.today():%Y-%m-%d}.db")
+    if not os.path.exists(target):
+        copy_db(DB_PATH, target)
+    autos = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("auto-") and f.endswith(".db"))
+    for old in autos[:-keep]:
+        try:
+            os.remove(os.path.join(BACKUP_DIR, old))
+        except OSError:
+            pass
+
+
+def get_settings():
+    with DB() as c:
+        return {r["key"]: r["value"] for r in c.execute("SELECT key,value FROM settings")}
+
+
+def put_settings(values):
+    with DB() as c:
+        for k, v in values.items():
+            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, "" if v is None else str(v)))
+
+
+def password_set():
+    return bool(get_settings().get("password_hash"))
+
+
+def hash_pw(pw, salt):
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), bytes.fromhex(salt), 200000).hex()
+
+
+def set_password(pw):
+    if pw:
+        salt = secrets.token_hex(16)
+        put_settings({"password_salt": salt, "password_hash": hash_pw(pw, salt)})
+    else:
+        put_settings({"password_salt": "", "password_hash": ""})
+
+
+def check_password(pw):
+    s = get_settings()
+    if not s.get("password_hash"):
+        return True
+    return secrets.compare_digest(hash_pw(pw or "", s["password_salt"]), s["password_hash"])
+
+
+# --------------------------------------------------------------------------- helpers
+
+class ApiError(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+def today():
+    return datetime.date.today().isoformat()
+
+
+def to_int(v, default=0):
+    try:
+        return int(round(float(v)))
+    except (TypeError, ValueError):
+        return default
+
+
+def to_float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def valid_date(s):
+    try:
+        datetime.date.fromisoformat(s)
+        return s
+    except (TypeError, ValueError):
+        return None
+
+
+def compute_totals(items, discount_type, discount_value, tax_rate):
+    sub = sum(it["amount"] for it in items)
+    if discount_type == "fixed":
+        disc = min(max(to_int(discount_value), 0), sub)
+    else:
+        disc = int(round(sub * min(max(to_float(discount_value), 0), 100) / 100))
+    taxable = sub - disc
+    tax = int(round(taxable * max(to_float(tax_rate), 0) / 100))
+    return {"subtotal": sub, "discount_total": disc, "tax_total": tax, "total": taxable + tax}
+
+
+def display_status(d):
+    if d["status"] == "void":
+        return "void"
+    if d["status"] == "draft":
+        return "draft"
+    if d["paid_total"] >= d["total"]:
+        return "paid"
+    if d["paid_total"] > 0:
+        return "partial"
+    if d.get("due_date") and d["due_date"] < today():
+        return "overdue"
+    return "sent"
+
+
+def inv_dict(r):
+    d = dict(r)
+    try:
+        snap = json.loads(d.get("customer_snapshot") or "{}")
+    except ValueError:
+        snap = {}
+    d["customer"] = snap
+    d["customer_name"] = snap.get("name") or "—"
+    d["display_status"] = display_status(d)
+    d["balance"] = max(d["total"] - d["paid_total"], 0) if d["status"] != "void" else 0
+    d.pop("customer_snapshot", None)
+    return d
+
+
+def next_number(c=None):
+    s = get_settings()
+    prefix = s.get("invoice_prefix", "")
+    pad = max(min(to_int(s.get("number_padding"), 4), 10), 1)
+    n = max(to_int(s.get("next_number"), 1), 1)
+    own = c is None
+    if own:
+        conn = sqlite3.connect(DB_PATH)
+    else:
+        conn = c
+    try:
+        while True:
+            num = f"{prefix}{str(n).zfill(pad)}"
+            if not conn.execute("SELECT 1 FROM invoices WHERE number=?", (num,)).fetchone():
+                return num
+            n += 1
+    finally:
+        if own:
+            conn.close()
+
+
+NUMBER_SERIES = {  # kind: (prefix setting, next setting, table, column)
+    "receipt": ("receipt_prefix", "next_receipt", "payments", "receipt_no"),
+    "do": ("do_prefix", "next_do", "invoices", "do_number"),
+}
+
+
+def take_number(c, kind):
+    """Next free receipt / delivery-order number, using connection `c` (so it works inside a transaction)."""
+    pkey, nkey, table, col = NUMBER_SERIES[kind]
+    st = {r[0]: r[1] for r in c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?)", (pkey, nkey, "number_padding"))}
+    prefix = st.get(pkey) if st.get(pkey) is not None else DEFAULT_SETTINGS[pkey]
+    pad = max(min(to_int(st.get("number_padding"), 4), 10), 1)
+    n = max(to_int(st.get(nkey), 1), 1)
+    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=?", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
+        n += 1
+    c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (nkey, str(n + 1)))
+    return f"{prefix}{str(n).zfill(pad)}"
+
+
+def bump_number(number):
+    s = get_settings()
+    prefix = s.get("invoice_prefix", "")
+    if number.startswith(prefix):
+        rest = number[len(prefix):]
+        if rest.isdigit():
+            n = int(rest) + 1
+            if n > to_int(s.get("next_number"), 1):
+                put_settings({"next_number": n})
+
+
+def money(cents, sym):
+    v = cents / 100
+    return f"{'-' if v < 0 else ''}{sym} {abs(v):,.2f}"
+
+
+def nice_date(s):
+    try:
+        d = datetime.date.fromisoformat(s)
+        return f"{d.day} {d.strftime('%b %Y')}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def fmt_qty(q):
+    return f"{q:g}" if abs(q - round(q)) > 1e-9 else str(int(round(q)))
+
+
+# --------------------------------------------------------------------------- API handlers
+
+def recalc_paid(c, inv_id):
+    paid = c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE invoice_id=?", (inv_id,)).fetchone()[0]
+    c.execute("UPDATE invoices SET paid_total=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (paid, inv_id))
+
+
+def load_invoice(c, inv_id):
+    r = c.execute("SELECT * FROM invoices WHERE id=?", (inv_id,)).fetchone()
+    if not r:
+        raise ApiError("Invoice not found.", 404)
+    d = inv_dict(r)
+    if d["customer_id"]:  # contact details may have been added after the invoice was made
+        cu = c.execute("SELECT phone, email FROM customers WHERE id=?", (d["customer_id"],)).fetchone()
+        if cu:
+            d["contact"] = {"phone": cu["phone"] or d["customer"].get("phone") or "", "email": cu["email"] or d["customer"].get("email") or ""}
+    d.setdefault("contact", {"phone": d["customer"].get("phone") or "", "email": d["customer"].get("email") or ""})
+    d["items"] = [dict(x) for x in c.execute("SELECT * FROM invoice_items WHERE invoice_id=? ORDER BY position,id", (inv_id,))]
+    d["payments"] = [dict(x) for x in c.execute("SELECT * FROM payments WHERE invoice_id=? ORDER BY date DESC,id DESC", (inv_id,))]
+    return d
+
+
+def api_dashboard(h, q):
+    t = datetime.date.today()
+    with DB() as c:
+        rows = [inv_dict(r) for r in c.execute("SELECT * FROM invoices ORDER BY issue_date DESC, id DESC")]
+        pays = [dict(r) for r in c.execute("SELECT date, amount FROM payments")]
+        customers = c.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+    active = [r for r in rows if r["status"] not in ("draft", "void")]
+    outstanding = sum(r["balance"] for r in active)
+    overdue = [r for r in active if r["display_status"] == "overdue"]
+    month_key = t.strftime("%Y-%m")
+    received_month = sum(p["amount"] for p in pays if (p["date"] or "").startswith(month_key))
+    invoiced_year = sum(r["total"] for r in active if (r["issue_date"] or "").startswith(str(t.year)))
+    monthly = []
+    y, m = t.year, t.month
+    keys = []
+    for _ in range(6):
+        keys.append((y, m))
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    for y, m in reversed(keys):
+        k = f"{y:04d}-{m:02d}"
+        monthly.append({
+            "label": datetime.date(y, m, 1).strftime("%b"),
+            "received": sum(p["amount"] for p in pays if (p["date"] or "").startswith(k)),
+            "invoiced": sum(r["total"] for r in active if (r["issue_date"] or "").startswith(k)),
+        })
+    return {
+        "stats": {
+            "outstanding": outstanding, "overdue": sum(r["balance"] for r in overdue), "overdue_count": len(overdue),
+            "received_month": received_month, "invoiced_year": invoiced_year,
+            "invoice_count": len(rows), "customer_count": customers,
+            "unpaid_count": len([r for r in active if r["balance"] > 0]),
+        },
+        "monthly": monthly,
+        "recent": rows[:6],
+        "attention": sorted(overdue, key=lambda r: r["due_date"] or "")[:5],
+        "guide": guide_state(rows, customers, len(pays)),
+    }
+
+
+def guide_state(rows, customers, payments):
+    """Progress of the "Get started" checklist on the dashboard."""
+    s = get_settings()
+    unpaid = [r for r in rows if r["status"] not in ("draft", "void") and r["balance"] > 0]
+    drafts = [r for r in rows if r["status"] == "draft"]
+    return {
+        "dismissed": s.get("guide_dismissed") == "1",
+        "profile": bool((s.get("company_address") or "").strip() and (s.get("company_phone") or s.get("company_email"))),
+        "payment": bool((s.get("payment_info") or "").strip()),
+        "customer": customers > 0,
+        "invoice": bool(rows),
+        "sent": any(r["status"] != "draft" for r in rows),
+        "paid": payments > 0,
+        "draft_id": drafts[0]["id"] if drafts else None,
+        "unpaid_id": unpaid[0]["id"] if unpaid else None,
+    }
+
+
+def api_customers_list(h, q):
+    with DB() as c:
+        rows = c.execute("""
+          SELECT cu.*, COUNT(i.id) AS invoice_count,
+            COALESCE(SUM(CASE WHEN i.status NOT IN ('draft','void') AND i.total > i.paid_total
+                         THEN i.total - i.paid_total ELSE 0 END),0) AS outstanding
+          FROM customers cu LEFT JOIN invoices i ON i.customer_id = cu.id
+          GROUP BY cu.id ORDER BY cu.name COLLATE NOCASE""").fetchall()
+    return [dict(r) for r in rows]
+
+
+CUSTOMER_FIELDS = ["name", "company", "email", "phone", "address", "tax_id", "notes", "id_type", "id_no", "sst_no"]
+SNAPSHOT_FIELDS = ("name", "company", "email", "phone", "address", "tax_id", "id_type", "id_no", "sst_no")
+
+
+def _customer_values(b):
+    vals = {k: str(b.get(k) or "").strip() for k in CUSTOMER_FIELDS}
+    if not vals["name"]:
+        raise ApiError("Customer name is required.")
+    return vals
+
+
+def api_customer_create(h, q):
+    v = _customer_values(h.body())
+    with DB() as c:
+        cur = c.execute(f"INSERT INTO customers({','.join(CUSTOMER_FIELDS)}) VALUES({','.join('?' * len(CUSTOMER_FIELDS))})",
+                        [v[k] for k in CUSTOMER_FIELDS])
+        return dict(c.execute("SELECT * FROM customers WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+def api_customer_update(h, q, cid):
+    v = _customer_values(h.body())
+    with DB() as c:
+        c.execute(f"UPDATE customers SET {','.join(k + '=?' for k in CUSTOMER_FIELDS)} WHERE id=?",
+                  [v[k] for k in CUSTOMER_FIELDS] + [int(cid)])
+        r = c.execute("SELECT * FROM customers WHERE id=?", (int(cid),)).fetchone()
+        if not r:
+            raise ApiError("Customer not found.", 404)
+        return dict(r)
+
+
+def api_customer_delete(h, q, cid):
+    with DB() as c:
+        n = c.execute("SELECT COUNT(*) FROM invoices WHERE customer_id=?", (int(cid),)).fetchone()[0]
+        if n:
+            raise ApiError(f"This customer has {n} invoice(s). Delete those invoices first.")
+        c.execute("DELETE FROM customers WHERE id=?", (int(cid),))
+    return {"ok": True}
+
+
+def api_products_list(h, q):
+    with DB() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM products ORDER BY name COLLATE NOCASE")]
+
+
+def _product_values(b):
+    name = str(b.get("name") or "").strip()
+    if not name:
+        raise ApiError("Item name is required.")
+    return [name, str(b.get("description") or "").strip(), str(b.get("unit") or "").strip(), max(to_int(b.get("price")), 0),
+            str(b.get("class_code") or "").strip()[:10]]
+
+
+def api_product_create(h, q):
+    v = _product_values(h.body())
+    with DB() as c:
+        cur = c.execute("INSERT INTO products(name,description,unit,price,class_code) VALUES(?,?,?,?,?)", v)
+        return dict(c.execute("SELECT * FROM products WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+def api_product_update(h, q, pid):
+    v = _product_values(h.body())
+    with DB() as c:
+        c.execute("UPDATE products SET name=?,description=?,unit=?,price=?,class_code=? WHERE id=?", v + [int(pid)])
+    return {"ok": True}
+
+
+def api_product_delete(h, q, pid):
+    with DB() as c:
+        c.execute("DELETE FROM products WHERE id=?", (int(pid),))
+    return {"ok": True}
+
+
+def api_invoices_list(h, q):
+    with DB() as c:
+        rows = [inv_dict(r) for r in c.execute("SELECT * FROM invoices ORDER BY issue_date DESC, id DESC")]
+    cid = q.get("customer", [""])[0]
+    if cid:
+        rows = [r for r in rows if str(r["customer_id"]) == cid]
+    return rows
+
+
+def _save_invoice(h, inv_id=None):
+    b = h.body()
+    with DB() as c:
+        cust = c.execute("SELECT * FROM customers WHERE id=?", (to_int(b.get("customer_id")),)).fetchone()
+        if not cust:
+            raise ApiError("Please choose a customer.")
+        number = str(b.get("number") or "").strip()
+        if not number:
+            raise ApiError("Invoice number is required.")
+        if c.execute("SELECT 1 FROM invoices WHERE number=? AND id<>?", (number, inv_id or 0)).fetchone():
+            raise ApiError(f"Invoice number {number} is already used.")
+        issue = valid_date(b.get("issue_date")) or today()
+        due = valid_date(b.get("due_date")) or issue
+        items = []
+        for it in b.get("items") or []:
+            desc = str(it.get("description") or "").strip()
+            details = str(it.get("details") or "").strip()
+            qty = to_float(it.get("qty"), 0)
+            price = to_int(it.get("unit_price"))
+            if not desc and not details and not price:
+                continue
+            if not desc:
+                raise ApiError("Every line item needs a description.")
+            items.append({"description": desc, "details": details, "qty": qty, "unit_price": price,
+                          "amount": int(round(qty * price)), "class_code": str(it.get("class_code") or "").strip()[:10]})
+        if not items:
+            raise ApiError("Add at least one line item.")
+        dtype = "fixed" if b.get("discount_type") == "fixed" else "percent"
+        dval = to_float(b.get("discount_value"))
+        rate = to_float(b.get("tax_rate"))
+        tot = compute_totals(items, dtype, dval, rate)
+        snap = json.dumps({k: cust[k] for k in SNAPSHOT_FIELDS})
+        status = b.get("status")
+        fields = dict(number=number, customer_id=cust["id"], customer_snapshot=snap, issue_date=issue, due_date=due,
+                      discount_type=dtype, discount_value=dval, tax_label=str(b.get("tax_label") or "Tax").strip() or "Tax",
+                      tax_rate=rate, notes=str(b.get("notes") or ""), terms=str(b.get("terms") or ""), **tot)
+        if status in ("draft", "sent"):
+            fields["status"] = status
+        if "payment_info" in b:
+            fields["payment_info"] = str(b.get("payment_info") or "")
+        if inv_id:
+            if not c.execute("SELECT 1 FROM invoices WHERE id=?", (inv_id,)).fetchone():
+                raise ApiError("Invoice not found.", 404)
+            c.execute(f"UPDATE invoices SET {','.join(k + '=?' for k in fields)}, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                      list(fields.values()) + [inv_id])
+            c.execute("DELETE FROM invoice_items WHERE invoice_id=?", (inv_id,))
+        else:
+            fields.setdefault("status", "draft")
+            cur = c.execute(f"INSERT INTO invoices({','.join(fields)}) VALUES({','.join('?' * len(fields))})", list(fields.values()))
+            inv_id = cur.lastrowid
+        for i, it in enumerate(items):
+            c.execute("INSERT INTO invoice_items(invoice_id,position,description,details,qty,unit_price,amount,class_code) VALUES(?,?,?,?,?,?,?,?)",
+                      (inv_id, i, it["description"], it["details"], it["qty"], it["unit_price"], it["amount"], it["class_code"]))
+    bump_number(number)
+    with DB() as c:
+        return load_invoice(c, inv_id)
+
+
+def api_invoice_create(h, q):
+    return _save_invoice(h)
+
+
+def api_invoice_update(h, q, iid):
+    return _save_invoice(h, int(iid))
+
+
+def api_invoice_get(h, q, iid):
+    with DB() as c:
+        inv = load_invoice(c, int(iid))
+    s = get_settings()
+    if s.get("einvoice_enabled") == "1":
+        inv["einvoice_issues"] = einvoice_issues(inv, s)
+    return inv
+
+
+def api_invoice_delete(h, q, iid):
+    with DB() as c:
+        c.execute("DELETE FROM invoices WHERE id=?", (int(iid),))
+    return {"ok": True}
+
+
+def api_invoice_status(h, q, iid):
+    st = h.body().get("status")
+    if st not in ("draft", "sent", "void"):
+        raise ApiError("Unknown status.")
+    with DB() as c:
+        c.execute("UPDATE invoices SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (st, int(iid)))
+        return load_invoice(c, int(iid))
+
+
+def api_invoice_duplicate(h, q, iid):
+    with DB() as c:
+        src = c.execute("SELECT * FROM invoices WHERE id=?", (int(iid),)).fetchone()
+        if not src:
+            raise ApiError("Invoice not found.", 404)
+        num = next_number(c)
+        s = get_settings()
+        issue = today()
+        due = (datetime.date.today() + datetime.timedelta(days=to_int(s.get("default_due_days"), 14))).isoformat()
+        cols = ["customer_id", "customer_snapshot", "discount_type", "discount_value", "tax_label", "tax_rate",
+                "notes", "terms", "payment_info", "subtotal", "discount_total", "tax_total", "total"]
+        cur = c.execute(f"INSERT INTO invoices(number,issue_date,due_date,status,{','.join(cols)}) VALUES(?,?,?,'draft',{','.join('?' * len(cols))})",
+                        [num, issue, due] + [src[k] for k in cols])
+        new_id = cur.lastrowid
+        c.execute("""INSERT INTO invoice_items(invoice_id,position,description,details,qty,unit_price,amount,class_code)
+                     SELECT ?,position,description,details,qty,unit_price,amount,class_code FROM invoice_items WHERE invoice_id=?""",
+                  (new_id, int(iid)))
+    bump_number(num)
+    return {"id": new_id}
+
+
+def api_payment_create(h, q, iid):
+    b = h.body()
+    amt = to_int(b.get("amount"))
+    if amt <= 0:
+        raise ApiError("Payment amount must be more than zero.")
+    with DB() as c:
+        inv = c.execute("SELECT * FROM invoices WHERE id=?", (int(iid),)).fetchone()
+        if not inv:
+            raise ApiError("Invoice not found.", 404)
+        if inv["status"] == "void":
+            raise ApiError("This invoice is void.")
+        c.execute("INSERT INTO payments(invoice_id,date,amount,method,note,receipt_no) VALUES(?,?,?,?,?,?)",
+                  (int(iid), valid_date(b.get("date")) or today(), amt, str(b.get("method") or ""), str(b.get("note") or ""),
+                   take_number(c, "receipt")))
+        if inv["status"] == "draft":
+            c.execute("UPDATE invoices SET status='sent' WHERE id=?", (int(iid),))
+        recalc_paid(c, int(iid))
+        return load_invoice(c, int(iid))
+
+
+def api_payment_delete(h, q, pid):
+    with DB() as c:
+        r = c.execute("SELECT invoice_id FROM payments WHERE id=?", (int(pid),)).fetchone()
+        if not r:
+            raise ApiError("Payment not found.", 404)
+        c.execute("DELETE FROM payments WHERE id=?", (int(pid),))
+        recalc_paid(c, r["invoice_id"])
+        return load_invoice(c, r["invoice_id"])
+
+
+def api_settings_get(h, q):
+    s = get_settings()
+    out = {k: s.get(k, "") for k in PUBLIC_SETTING_KEYS}
+    out["has_password"] = bool(s.get("password_hash"))
+    out["has_smtp_pass"] = bool(s.get("smtp_pass"))
+    out["db_path"] = DB_PATH
+    out["version"] = APP_VERSION
+    out["can_self_update"] = FROZEN and os.name == "nt"
+    out["releases_page"] = RELEASES_PAGE
+    return out
+
+
+def api_settings_put(h, q):
+    b = h.body()
+    vals = {k: b[k] for k in PUBLIC_SETTING_KEYS if k in b}
+    if b.get("smtp_pass"):  # blank = keep the saved password; "clear_smtp_pass" removes it
+        vals["smtp_pass"] = b["smtp_pass"]
+    if b.get("clear_smtp_pass"):
+        vals["smtp_pass"] = ""
+    put_settings(vals)
+    return api_settings_get(h, q)
+
+
+def api_password(h, q):
+    b = h.body()
+    if password_set() and not check_password(b.get("current") or ""):
+        raise ApiError("Current password is incorrect.")
+    new = b.get("new") or ""
+    if new and len(new) < 4:
+        raise ApiError("Use at least 4 characters.")
+    set_password(new)
+    SESSIONS.clear()
+    headers = {}
+    if new:
+        tok = secrets.token_urlsafe(32)
+        SESSIONS.add(tok)
+        headers["Set-Cookie"] = f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"
+    h.send_json({"ok": True, "has_password": bool(new)}, headers=headers)
+
+
+def api_next_number(h, q):
+    return {"number": next_number()}
+
+
+def api_backup(h, q):
+    tmp = tempfile.mktemp(suffix=".db")
+    try:
+        src = sqlite3.connect(DB_PATH)
+        dst = sqlite3.connect(tmp)
+        src.backup(dst)
+        dst.close()
+        src.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    name = f"eazy-invoice-backup-{datetime.datetime.now():%Y%m%d-%H%M}.db"
+    h.send_bytes(data, "application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+def api_restore(h, q):
+    """Replace all data with an uploaded backup file. The current data is saved in backups/ first."""
+    n = int(h.headers.get("Content-Length") or 0)
+    if n <= 0:
+        raise ApiError("Choose a backup file.")
+    if n > 500 * 1024 * 1024:
+        raise ApiError("That file is too large.", 413)
+    data = h.rfile.read(n)
+    fd, tmp = tempfile.mkstemp(suffix=".db", dir=DATA_DIR)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        ok, _ = db_is_ours(tmp)
+        if not ok:
+            raise ApiError("This is not an Eazy Invoice data file. Choose a backup (.db) made by Eazy Invoice (or Tommy Invoice).")
+        safety = None
+        if os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[1]:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            safety = os.path.join(BACKUP_DIR, f"before-restore-{datetime.datetime.now():%Y%m%d-%H%M%S}.db")
+            copy_db(DB_PATH, safety)
+        copy_db(tmp, DB_PATH)
+        init_db()  # bring older backups up to the current table layout
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    s = get_settings()
+    return {"ok": True, "company_name": s.get("company_name"), "safety_copy": safety}
+
+
+def api_open_data_folder(h, q):
+    if os.name == "nt":
+        os.startfile(DATA_DIR)  # noqa
+    else:
+        webbrowser.open("file://" + DATA_DIR)
+    return {"ok": True}
+
+
+def find_browser():
+    cands = [
+        os.environ.get("EAZY_BROWSER") or os.environ.get("TOMMY_BROWSER"),
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    for n in ("msedge", "microsoft-edge", "google-chrome", "chrome", "chromium", "chromium-browser"):
+        p = shutil.which(n)
+        if p:
+            return p
+    return None
+
+
+def send_file(h, data, fname, ctype="application/pdf", inline=False):
+    ascii_name = re.sub(r"[^A-Za-z0-9._ -]+", "_", fname)
+    h.send_bytes(data, ctype, headers={
+        "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename=\"{ascii_name}\"; filename*=UTF-8''{urllib.parse.quote(fname)}"})
+
+
+def invoice_pdf_bytes(iid):
+    """PDF bytes for an invoice (fpdf2, or headless Edge/Chrome when fpdf2 is missing)."""
+    with DB() as c:
+        inv = load_invoice(c, int(iid))
+    try:
+        return inv, render_invoice_pdf(inv, get_settings())
+    except ImportError:
+        return inv, browser_pdf(int(iid))  # running the .py without fpdf2 installed
+
+
+def api_invoice_pdf(h, q, iid):
+    inv, data = invoice_pdf_bytes(iid)
+    send_file(h, data, pdf_name(inv["number"]), inline=q.get("inline", [""])[0] == "1")
+
+
+def need_fpdf(fn, *a):
+    try:
+        return fn(*a)
+    except ImportError:
+        raise ApiError("Receipts and delivery orders need the fpdf2 package: run  pip install fpdf2 pillow", 500)
+
+
+def load_payment(c, pid):
+    p = c.execute("SELECT * FROM payments WHERE id=?", (int(pid),)).fetchone()
+    if not p:
+        raise ApiError("Payment not found.", 404)
+    return dict(p), load_invoice(c, p["invoice_id"])
+
+
+def api_receipt_pdf(h, q, pid):
+    with DB() as c:
+        pay, inv = load_payment(c, pid)
+    s = get_settings()
+    spec = receipt_spec(inv, pay, s)
+    send_file(h, need_fpdf(render_doc_pdf, spec, s), spec["file_title"] + ".pdf", inline=q.get("inline", [""])[0] == "1")
+
+
+def ensure_do_number(iid):
+    with DB() as c:
+        r = c.execute("SELECT do_number FROM invoices WHERE id=?", (int(iid),)).fetchone()
+        if not r:
+            raise ApiError("Invoice not found.", 404)
+        if not r["do_number"]:
+            c.execute("UPDATE invoices SET do_number=? WHERE id=?", (take_number(c, "do"), int(iid)))
+        return load_invoice(c, int(iid))
+
+
+def api_do_pdf(h, q, iid):
+    inv = ensure_do_number(iid)
+    s = get_settings()
+    spec = do_spec(inv, s)
+    send_file(h, need_fpdf(render_doc_pdf, spec, s), spec["file_title"] + ".pdf", inline=q.get("inline", [""])[0] == "1")
+
+
+def browser_pdf(iid):
+    browser = find_browser()
+    if not browser:
+        raise ApiError("PDF export needs Microsoft Edge or Google Chrome. Use Print → Save as PDF instead.", 500)
+    tok = secrets.token_urlsafe(24)
+    PRINT_TOKENS[tok] = time.time()
+    work = tempfile.mkdtemp(prefix="eazy_pdf_")
+    out = os.path.join(work, "invoice.pdf")
+    url = f"http://127.0.0.1:{STATE['port']}/doc/invoice/{iid}?pt={tok}"
+    cmd = [browser, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+           "--disable-extensions", f"--user-data-dir={os.path.join(work, 'profile')}",
+           "--no-pdf-header-footer", "--print-to-pdf-no-header", f"--print-to-pdf={out}", url]
+    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, creationflags=flags)
+        if not os.path.isfile(out) or os.path.getsize(out) == 0:
+            raise ApiError("The browser could not create the PDF. Use Print → Save as PDF instead.", 500)
+        with open(out, "rb") as f:
+            data = f.read()
+    except subprocess.TimeoutExpired:
+        raise ApiError("PDF export timed out. Use Print → Save as PDF instead.", 500)
+    finally:
+        PRINT_TOKENS.pop(tok, None)
+        shutil.rmtree(work, ignore_errors=True)
+    return data
+
+
+def pdf_name(number):
+    """File name = the invoice number, only removing characters Windows does not allow."""
+    return (re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", number or "").strip(" .") or "invoice") + ".pdf"
+
+
+def api_reports(h, q):
+    f = valid_date(q.get("from", [""])[0])
+    t = valid_date(q.get("to", [""])[0])
+    if not f or not t:
+        raise ApiError("Choose a date range.")
+    if f > t:
+        f, t = t, f
+    d0, d1 = datetime.date.fromisoformat(f), datetime.date.fromisoformat(t)
+    days = (d1 - d0).days + 1
+    gran = "day" if days <= 62 else "month"
+    pf, pt = (d0 - datetime.timedelta(days=days)).isoformat(), (d0 - datetime.timedelta(days=1)).isoformat()
+    with DB() as c:
+        rows = [inv_dict(r) for r in c.execute(
+            "SELECT * FROM invoices WHERE status NOT IN ('draft','void') AND issue_date BETWEEN ? AND ? ORDER BY issue_date, id", (f, t))]
+        pays = [dict(r) for r in c.execute(
+            "SELECT p.date, p.amount, p.method, i.customer_snapshot FROM payments p JOIN invoices i ON i.id = p.invoice_id "
+            "WHERE p.date BETWEEN ? AND ?", (f, t))]
+        items = []
+        if rows:
+            ids = [r["id"] for r in rows]
+            items = [dict(r) for r in c.execute(
+                f"SELECT description, SUM(qty) AS qty, SUM(amount) AS amount, COUNT(DISTINCT invoice_id) AS invoices "
+                f"FROM invoice_items WHERE invoice_id IN ({','.join('?' * len(ids))}) "
+                f"GROUP BY description COLLATE NOCASE ORDER BY amount DESC LIMIT 8", ids)]
+        prev_inv = c.execute("SELECT COALESCE(SUM(total),0) FROM invoices WHERE status NOT IN ('draft','void') "
+                             "AND issue_date BETWEEN ? AND ?", (pf, pt)).fetchone()[0]
+        prev_rec = c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE date BETWEEN ? AND ?", (pf, pt)).fetchone()[0]
+
+    # time buckets
+    keys = []
+    if gran == "day":
+        for i in range(days):
+            d = d0 + datetime.timedelta(days=i)
+            keys.append((d.isoformat(), str(d.day), f"{d.day} {d.strftime('%b %Y')}"))
+    else:
+        y, m = d0.year, d0.month
+        multi_year = d0.year != d1.year
+        while (y, m) <= (d1.year, d1.month):
+            d = datetime.date(y, m, 1)
+            keys.append((f"{y:04d}-{m:02d}", d.strftime("%b") + (d.strftime(" %y") if multi_year else ""), d.strftime("%B %Y")))
+            m += 1
+            if m == 13:
+                y, m = y + 1, 1
+    klen = 10 if gran == "day" else 7
+    series = {k: {"key": k, "label": lab, "title": title, "invoiced": 0, "received": 0} for k, lab, title in keys}
+    for r in rows:
+        b = series.get((r["issue_date"] or "")[:klen])
+        if b:
+            b["invoiced"] += r["total"]
+    for p in pays:
+        b = series.get((p["date"] or "")[:klen])
+        if b:
+            b["received"] += p["amount"]
+
+    status = {}
+    for r in rows:
+        s = status.setdefault(r["display_status"], {"status": r["display_status"], "amount": 0, "count": 0})
+        s["amount"] += r["total"]
+        s["count"] += 1
+    customers = {}
+    for r in rows:
+        cu = customers.setdefault(r["customer_name"], {"name": r["customer_name"], "invoiced": 0, "balance": 0, "count": 0})
+        cu["invoiced"] += r["total"]
+        cu["balance"] += r["balance"]
+        cu["count"] += 1
+    methods = {}
+    for p in pays:
+        k = p["method"] or "Other"
+        mm = methods.setdefault(k, {"method": k, "amount": 0, "count": 0})
+        mm["amount"] += p["amount"]
+        mm["count"] += 1
+
+    invoiced = sum(r["total"] for r in rows)
+    received = sum(p["amount"] for p in pays)
+    return {
+        "range": {"from": f, "to": t, "days": days, "granularity": gran, "prev_from": pf, "prev_to": pt},
+        "totals": {
+            "invoiced": invoiced, "received": received,
+            "outstanding": sum(r["balance"] for r in rows),
+            "tax": sum(r["tax_total"] for r in rows), "discount": sum(r["discount_total"] for r in rows),
+            "count": len(rows), "avg": int(round(invoiced / len(rows))) if rows else 0,
+            "customers": len(customers), "prev_invoiced": prev_inv, "prev_received": prev_rec,
+        },
+        "series": list(series.values()),
+        "status": sorted(status.values(), key=lambda s: -s["amount"]),
+        "customers": sorted(customers.values(), key=lambda c: -c["invoiced"])[:8],
+        "items": items,
+        "methods": sorted(methods.values(), key=lambda m: -m["amount"]),
+        "invoices": rows,
+    }
+
+
+# --------------------------------------------------------------------------- sending (WhatsApp / e-mail)
+
+def wa_phone(raw, currency="MYR"):
+    """Phone number in the international digits-only form wa.me expects. Local Malaysian numbers (012-…) get 60."""
+    d = re.sub(r"\D", "", raw or "")
+    if d.startswith("00"):
+        d = d[2:]
+    elif d.startswith("0") and currency == "MYR":
+        d = "60" + d[1:]
+    return d if len(d) >= 8 else ""
+
+
+# Messages to customers (WhatsApp / e-mail), in the document language. {how} = the payment details block.
+SHARE_TEXT = {
+    "en": {
+        "hi": "Hi {name},", "hi0": "Hi,", "how": "\n\nPayment details:\n{info}", "bye": "\n\nThank you,\n{company}",
+        "invoice": ("Invoice {no} from {company}", "{hi}\n\nPlease find attached invoice {no} for {total}, due {due}.{how}{bye}"),
+        "overdue": ("Reminder: invoice {no} is overdue", "{hi}\n\nA friendly reminder that invoice {no} for {bal} was due on {due}. "
+                    "If you have already paid, please ignore this message and send us the payment slip.{how}{bye}"),
+        "partial": ("Invoice {no} - balance {bal}", "{hi}\n\nThank you for your payment so far. The balance for invoice {no} is {bal}, due {due}.{how}{bye}"),
+        "receipt": ("Receipt {rno} from {company}", "{hi}\n\nThank you! We have received your payment of {amt} for invoice {no} on {date}.\n\n"
+                    "Receipt {rno} is attached for your records.{bye}"),
+    },
+    "ms": {
+        "hi": "Hai {name},", "hi0": "Hai,", "how": "\n\nButiran pembayaran:\n{info}", "bye": "\n\nTerima kasih,\n{company}",
+        "invoice": ("Invois {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan invois {no} berjumlah {total}, perlu dibayar sebelum {due}.{how}{bye}"),
+        "overdue": ("Peringatan: invois {no} telah lewat", "{hi}\n\nIni peringatan mesra bahawa invois {no} berjumlah {bal} telah tamat tempoh pada {due}. "
+                    "Jika anda sudah membuat bayaran, sila abaikan mesej ini dan kongsikan slip bayaran dengan kami.{how}{bye}"),
+        "partial": ("Invois {no} - baki {bal}", "{hi}\n\nTerima kasih atas bayaran anda setakat ini. Baki untuk invois {no} ialah {bal}, perlu dibayar sebelum {due}.{how}{bye}"),
+        "receipt": ("Resit {rno} daripada {company}", "{hi}\n\nTerima kasih! Kami telah menerima bayaran anda sebanyak {amt} untuk invois {no} pada {date}.\n\n"
+                    "Resit {rno} dilampirkan untuk rekod anda.{bye}"),
+    },
+    "zh": {
+        "hi": "{name} 您好，", "hi0": "您好，", "how": "\n\n付款方式：\n{info}", "bye": "\n\n谢谢！\n{company}",
+        "invoice": ("{company} 发票 {no}", "{hi}\n\n附上发票 {no}，金额 {total}，请于 {due} 前付款。{how}{bye}"),
+        "overdue": ("提醒：发票 {no} 已逾期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）已于 {due} 到期。如您已付款，请忽略此信息，并将付款凭证发给我们。{how}{bye}"),
+        "partial": ("发票 {no} 余额 {bal}", "{hi}\n\n感谢您的付款。发票 {no} 尚余 {bal}，请于 {due} 前付清。{how}{bye}"),
+        "receipt": ("{company} 收据 {rno}", "{hi}\n\n谢谢！我们已于 {date} 收到您为发票 {no} 支付的 {amt}。\n\n附上收据 {rno}，请妥善保存。{bye}"),
+    },
+}
+
+
+def share_texts(inv, s, pay=None):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    L = SHARE_TEXT[doc_lang(s)]
+    company = s.get("company_name") or ""
+    name = (inv["customer"].get("name") or "").strip()
+    v = {"company": company, "no": inv["number"], "total": money(inv["total"], sym), "bal": money(inv["balance"], sym),
+         "due": doc_date(s, inv["due_date"])}
+    v["hi"] = L["hi"].format(name=name) if name else L["hi0"]
+    v["bye"] = L["bye"].format(company=company)
+    if pay:
+        kind = "receipt"
+        v.update(rno=pay["receipt_no"], amt=money(pay["amount"], sym), date=doc_date(s, pay["date"]), how="")
+        key = "receipt"
+    else:
+        st = inv["display_status"]
+        info = (invoice_payment_info(inv, s) or "").strip()
+        v["how"] = L["how"].format(info=info) if info else ""
+        key = {"overdue": "overdue", "partial": "partial"}.get(st, "invoice")
+        kind = "invoice" if key == "invoice" else "reminder"
+    subject, body = L[key]
+    return kind, subject.format(**v), body.format(**v)
+
+
+def share_payload(inv, s, pay=None):
+    kind, subject, body = share_texts(inv, s, pay)
+    phone = wa_phone(inv["contact"]["phone"], s.get("currency") or "MYR")
+    q = urllib.parse.quote(body)
+    return {
+        "kind": kind, "subject": subject, "message": body,
+        "phone": phone, "phone_raw": inv["contact"]["phone"], "email": inv["contact"]["email"],
+        "whatsapp_url": f"https://wa.me/{phone}?text={q}" if phone else f"https://wa.me/?text={q}",
+        "smtp_ready": smtp_ready(s),
+        "pdf_name": (receipt_spec(inv, pay, s)["file_title"] + ".pdf") if pay else pdf_name(inv["number"]),
+    }
+
+
+def api_invoice_share(h, q, iid):
+    with DB() as c:
+        inv = load_invoice(c, int(iid))
+    return share_payload(inv, get_settings())
+
+
+def api_receipt_share(h, q, pid):
+    with DB() as c:
+        pay, inv = load_payment(c, pid)
+    return share_payload(inv, get_settings(), pay)
+
+
+def mark_sent(iid):
+    with DB() as c:
+        c.execute("UPDATE invoices SET status=CASE WHEN status='draft' THEN 'sent' ELSE status END, "
+                  "sent_at=COALESCE(sent_at, CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(iid),))
+
+
+def api_invoice_mark_shared(h, q, iid):
+    mark_sent(iid)
+    with DB() as c:
+        return load_invoice(c, int(iid))
+
+
+def smtp_ready(s):
+    return bool(s.get("smtp_host") and s.get("smtp_user") and s.get("smtp_pass"))
+
+
+EMAIL_RX = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+
+
+def send_email(s, to, subject, body, attachment=None):
+    """Send with the SMTP account from Settings. attachment = (file name, bytes)."""
+    if not smtp_ready(s):
+        raise ApiError("Set up e-mail sending in Settings first.")
+    rcpts = [x.strip() for x in re.split(r"[,;]", to or "") if x.strip()]
+    if not rcpts or not all(EMAIL_RX.match(x) for x in rcpts):
+        raise ApiError("Enter a valid e-mail address.")
+    msg = EmailMessage()
+    from_name = s.get("smtp_from_name") or s.get("company_name") or APP_NAME
+    msg["From"] = f'"{from_name}" <{s["smtp_user"]}>' if "@" in s["smtp_user"] else s["smtp_user"]
+    msg["To"] = ", ".join(rcpts)
+    msg["Subject"] = subject or APP_NAME
+    if s.get("company_email") and s["company_email"] != s["smtp_user"]:
+        msg["Reply-To"] = s["company_email"]
+    msg.set_content(body or "")
+    if attachment:
+        msg.add_attachment(attachment[1], maintype="application", subtype="pdf", filename=attachment[0])
+    port = to_int(s.get("smtp_port"), 587)
+    ctx = ssl.create_default_context()
+    try:
+        if port == 465:
+            srv = smtplib.SMTP_SSL(s["smtp_host"], port, timeout=25, context=ctx)
+        else:
+            srv = smtplib.SMTP(s["smtp_host"], port, timeout=25)
+            srv.starttls(context=ctx)
+        with srv:
+            srv.login(s["smtp_user"], s["smtp_pass"])
+            srv.send_message(msg)
+    except smtplib.SMTPAuthenticationError:
+        raise ApiError("E-mail login failed. Check the e-mail address and password in Settings "
+                       "(Gmail and Outlook need an App Password, not your normal password).")
+    except (OSError, smtplib.SMTPException) as e:
+        raise ApiError(f"Could not send the e-mail: {e}")
+
+
+def api_invoice_email(h, q, iid):
+    b = h.body()
+    inv, data = invoice_pdf_bytes(iid)
+    send_email(get_settings(), b.get("to"), b.get("subject"), b.get("body"), (pdf_name(inv["number"]), data))
+    mark_sent(iid)
+    return {"ok": True}
+
+
+def api_receipt_email(h, q, pid):
+    b = h.body()
+    with DB() as c:
+        pay, inv = load_payment(c, pid)
+    s = get_settings()
+    spec = receipt_spec(inv, pay, s)
+    send_email(s, b.get("to"), b.get("subject"), b.get("body"), (spec["file_title"] + ".pdf", need_fpdf(render_doc_pdf, spec, s)))
+    return {"ok": True}
+
+
+def api_email_test(h, q):
+    b = h.body()
+    s = get_settings()
+    send_email(s, b.get("to") or s.get("smtp_user"), f"{APP_NAME} test e-mail",
+               "It works! Eazy Invoice can now send invoices and receipts by e-mail.")
+    return {"ok": True}
+
+
+def api_open_url(h, q):
+    """Open a WhatsApp / mailto link with the system's default handler (WhatsApp Desktop, Outlook, the browser…)."""
+    url = str(h.body().get("url") or "")
+    if not (re.match(r"^(https://wa\.me/|https://api\.whatsapp\.com/|mailto:)", url) or url == RELEASES_PAGE):
+        raise ApiError("This link cannot be opened.")
+    if os.name == "nt":
+        os.startfile(url)  # noqa
+    else:
+        webbrowser.open(url)
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- LHDN e-Invoice preparation
+
+def einvoice_issues(inv, s):
+    """Details LHDN MyInvois needs that are still missing. This only checks; nothing is submitted."""
+    out = []
+    need = [("company_tax_id", "your TIN (Settings → Business profile)"), ("company_reg", "your registration no. (BRN)"),
+            ("company_msic", "your MSIC code"), ("company_activity", "your business activity description"),
+            ("company_address", "your business address"), ("company_phone", "your phone number")]
+    out += [f"Add {label}" for key, label in need if not (s.get(key) or "").strip()]
+    cu = inv["customer"]
+    nm = cu.get("name") or "the customer"
+    if not cu.get("tax_id"):
+        out.append(f"Add the TIN of {nm}")
+    if not cu.get("id_no"):
+        out.append(f"Add the BRN / NRIC / passport no. of {nm}")
+    if not cu.get("address"):
+        out.append(f"Add the address of {nm}")
+    if not (cu.get("phone") or inv["contact"]["phone"]):
+        out.append(f"Add the phone number of {nm}")
+    return out
+
+
+# --------------------------------------------------------------------------- export (CSV opens in Excel)
+
+def api_export(h, q, kind):
+    s = get_settings()
+    with DB() as c:
+        if kind == "invoices":
+            head = ["Invoice no.", "Status", "Issue date", "Due date", "Customer", "Company", "Customer TIN", "Customer ID no.",
+                    "Subtotal", "Discount", "Tax", "Total", "Paid", "Balance", "Currency", "Delivery order"]
+            rows = []
+            for r in c.execute("SELECT * FROM invoices ORDER BY issue_date, id"):
+                d = inv_dict(r)
+                cu = d["customer"]
+                rows.append([d["number"], d["display_status"], d["issue_date"], d["due_date"], cu.get("name"), cu.get("company"),
+                             cu.get("tax_id"), cu.get("id_no"), d["subtotal"] / 100, d["discount_total"] / 100, d["tax_total"] / 100,
+                             d["total"] / 100, d["paid_total"] / 100, d["balance"] / 100, s.get("currency"), d["do_number"]])
+        elif kind == "items":
+            head = ["Invoice no.", "Issue date", "Customer", "Line", "Description", "Details", "Qty", "Unit price", "Amount", "Classification"]
+            rows = []
+            for r in c.execute("SELECT i.number, i.issue_date, i.customer_snapshot, i.status, it.* FROM invoice_items it "
+                               "JOIN invoices i ON i.id = it.invoice_id ORDER BY i.issue_date, i.id, it.position"):
+                cu = json.loads(r["customer_snapshot"] or "{}")
+                rows.append([r["number"], r["issue_date"], cu.get("name"), r["position"] + 1, r["description"], r["details"],
+                             r["qty"], r["unit_price"] / 100, r["amount"] / 100, r["class_code"] or s.get("default_class_code")])
+        elif kind == "payments":
+            head = ["Receipt no.", "Date", "Invoice no.", "Customer", "Method", "Reference", "Amount"]
+            rows = [[r["receipt_no"], r["date"], r["number"], json.loads(r["customer_snapshot"] or "{}").get("name"),
+                     r["method"], r["note"], r["amount"] / 100]
+                    for r in c.execute("SELECT p.*, i.number, i.customer_snapshot FROM payments p JOIN invoices i ON i.id = p.invoice_id "
+                                       "ORDER BY p.date, p.id")]
+        elif kind == "customers":
+            head = ["Name", "Company", "Email", "Phone", "Address", "TIN", "ID type", "ID no.", "SST no.", "Notes"]
+            rows = [[r["name"], r["company"], r["email"], r["phone"], r["address"], r["tax_id"], r["id_type"], r["id_no"], r["sst_no"], r["notes"]]
+                    for r in c.execute("SELECT * FROM customers ORDER BY name COLLATE NOCASE")]
+        else:
+            raise ApiError("Unknown export.", 404)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(head)
+    w.writerows([["" if v is None else v for v in row] for row in rows])
+    data = ("﻿" + buf.getvalue()).encode("utf-8")  # BOM so Excel reads Chinese / accents correctly
+    send_file(h, data, f"eazy-invoice-{kind}-{datetime.date.today():%Y%m%d}.csv", "text/csv; charset=utf-8")
+
+
+# --------------------------------------------------------------------------- updates (GitHub Releases)
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4]) or (0,)
+
+
+def fetch_manifest():
+    """latest.json = {"version": "2.0.1", "url": "https://…/Eazy-Invoice.exe", "sha256": "…", "notes": "…"}"""
+    if not UPDATE_URL:
+        raise ApiError("Updates are turned off in this copy.")
+    req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": f"EazyInvoice/{APP_VERSION}", "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            m = json.loads(r.read(200000).decode("utf-8"))
+    except Exception as e:  # noqa - offline, GitHub down, no release yet…
+        raise ApiError(f"Could not check for updates ({e.__class__.__name__}). Check your internet connection.")
+    if not isinstance(m, dict) or not m.get("version") or not str(m.get("url", "")).startswith("https://") \
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", str(m.get("sha256", ""))):
+        raise ApiError("The update information on the server is not valid.")
+    return m
+
+
+def check_update(force=False):
+    cached = STATE.get("update")
+    if cached and not force and time.time() - cached["at"] < 6 * 3600:
+        return cached["info"]
+    m = fetch_manifest()
+    info = {"current": APP_VERSION, "latest": m["version"], "notes": str(m.get("notes") or "")[:4000],
+            "available": version_tuple(m["version"]) > version_tuple(APP_VERSION),
+            "can_install": FROZEN and os.name == "nt", "releases_page": RELEASES_PAGE}
+    STATE["update"] = {"at": time.time(), "info": info, "manifest": m}
+    return info
+
+
+def api_update_check(h, q):
+    if q.get("auto", [""])[0] == "1" and get_settings().get("update_check") == "0":
+        return {"current": APP_VERSION, "available": False, "disabled": True}
+    try:
+        return check_update(force=q.get("force", [""])[0] == "1")
+    except ApiError as e:
+        if q.get("auto", [""])[0] == "1":
+            return {"current": APP_VERSION, "available": False, "error": str(e)}  # silent background check
+        raise
+
+
+def api_update_install(h, q):
+    """Download the new .exe, check its SHA-256, swap it in next to the running one and restart."""
+    if not (FROZEN and os.name == "nt"):
+        raise ApiError("Automatic install only works in the Windows app. Download the new version from GitHub.")
+    check_update(force=True)
+    m = STATE["update"]["manifest"]
+    if version_tuple(m["version"]) <= version_tuple(APP_VERSION):
+        raise ApiError("You already have the latest version.")
+    exe = os.path.abspath(sys.executable)
+    tmp, old = exe + ".download", exe + ".old"
+    h_ = hashlib.sha256()
+    size = 0
+    try:
+        req = urllib.request.Request(m["url"], headers={"User-Agent": f"EazyInvoice/{APP_VERSION}"})
+        with urllib.request.urlopen(req, timeout=30) as r, open(tmp, "wb") as f:
+            while True:
+                chunk = r.read(1 << 16)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 400 * 1024 * 1024:
+                    raise ApiError("The download is unexpectedly large. Update cancelled.")
+                h_.update(chunk)
+                f.write(chunk)
+    except PermissionError:
+        raise ApiError(f"Eazy Invoice cannot write to {os.path.dirname(exe)}. Move the app to a folder you own "
+                       "(for example Desktop or Documents), or download the new version from GitHub.")
+    except ApiError:
+        _rm(tmp)
+        raise
+    except Exception as e:  # noqa
+        _rm(tmp)
+        raise ApiError(f"Download failed ({e.__class__.__name__}). Please try again.")
+    with open(tmp, "rb") as f:
+        is_exe = f.read(2) == b"MZ"
+    if h_.hexdigest().lower() != m["sha256"].lower() or not is_exe:
+        _rm(tmp)
+        raise ApiError("The downloaded file failed the safety check (checksum mismatch). Update cancelled.")
+    if os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[0]:  # safety copy of the data first
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        copy_db(DB_PATH, os.path.join(BACKUP_DIR, f"before-update-{APP_VERSION}-{datetime.datetime.now():%Y%m%d-%H%M%S}.db"))
+    _rm(old)
+    os.replace(exe, old)  # Windows lets a running .exe be renamed (not deleted)
+    try:
+        os.replace(tmp, exe)
+    except OSError:
+        os.replace(old, exe)
+        raise ApiError("Could not replace the app file. Update cancelled; nothing was changed.")
+    h.send_json({"ok": True, "version": m["version"]})
+
+    def restart():
+        time.sleep(0.6)
+        srv = STATE["server"]
+        srv.shutdown()
+        srv.server_close()
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen([exe, "--port", str(STATE["port"]), "--after-update"], close_fds=True, creationflags=flags)
+        os._exit(0)
+    threading.Thread(target=restart, daemon=True).start()
+
+
+def _rm(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def cleanup_old_exe():
+    """Remove the previous version left behind by an update (it may still be closing for a moment)."""
+    if not FROZEN:
+        return
+    old = os.path.abspath(sys.executable) + ".old"
+    for _ in range(20):
+        if not os.path.exists(old):
+            return
+        _rm(old)
+        time.sleep(1.5)
+
+
+def api_guide(h, q):
+    put_settings({"guide_dismissed": "1" if h.body().get("dismissed") else "0"})
+    return {"ok": True}
+
+
+def api_shutdown(h, q):
+    h.send_json({"ok": True, "native": bool(STATE.get("window"))})
+    if STATE.get("window"):
+        threading.Thread(target=close_window, daemon=True).start()  # main() then stops the server
+    else:
+        threading.Thread(target=lambda: (time.sleep(0.3), STATE["server"].shutdown()), daemon=True).start()
+
+
+ROUTES = [
+    ("GET", r"/api/dashboard", api_dashboard),
+    ("GET", r"/api/reports", api_reports),
+    ("GET", r"/api/customers", api_customers_list),
+    ("POST", r"/api/customers", api_customer_create),
+    ("PUT", r"/api/customers/(\d+)", api_customer_update),
+    ("DELETE", r"/api/customers/(\d+)", api_customer_delete),
+    ("GET", r"/api/products", api_products_list),
+    ("POST", r"/api/products", api_product_create),
+    ("PUT", r"/api/products/(\d+)", api_product_update),
+    ("DELETE", r"/api/products/(\d+)", api_product_delete),
+    ("GET", r"/api/invoices", api_invoices_list),
+    ("POST", r"/api/invoices", api_invoice_create),
+    ("GET", r"/api/invoices/(\d+)", api_invoice_get),
+    ("PUT", r"/api/invoices/(\d+)", api_invoice_update),
+    ("DELETE", r"/api/invoices/(\d+)", api_invoice_delete),
+    ("POST", r"/api/invoices/(\d+)/status", api_invoice_status),
+    ("POST", r"/api/invoices/(\d+)/duplicate", api_invoice_duplicate),
+    ("POST", r"/api/invoices/(\d+)/payments", api_payment_create),
+    ("GET", r"/api/invoices/(\d+)/pdf", api_invoice_pdf),
+    ("DELETE", r"/api/payments/(\d+)", api_payment_delete),
+    ("GET", r"/api/settings", api_settings_get),
+    ("PUT", r"/api/settings", api_settings_put),
+    ("POST", r"/api/password", api_password),
+    ("GET", r"/api/next-number", api_next_number),
+    ("GET", r"/api/backup", api_backup),
+    ("POST", r"/api/restore", api_restore),
+    ("POST", r"/api/open-data-folder", api_open_data_folder),
+    ("POST", r"/api/shutdown", api_shutdown),
+    ("GET", r"/api/payments/(\d+)/receipt", api_receipt_pdf),
+    ("GET", r"/api/payments/(\d+)/share", api_receipt_share),
+    ("POST", r"/api/payments/(\d+)/email", api_receipt_email),
+    ("GET", r"/api/invoices/(\d+)/do", api_do_pdf),
+    ("GET", r"/api/invoices/(\d+)/share", api_invoice_share),
+    ("POST", r"/api/invoices/(\d+)/shared", api_invoice_mark_shared),
+    ("POST", r"/api/invoices/(\d+)/email", api_invoice_email),
+    ("POST", r"/api/email/test", api_email_test),
+    ("POST", r"/api/open-url", api_open_url),
+    ("GET", r"/api/export/(invoices|items|payments|customers)", api_export),
+    ("GET", r"/api/update/check", api_update_check),
+    ("POST", r"/api/update/install", api_update_install),
+    ("POST", r"/api/guide", api_guide),
+]
+
+
+# --------------------------------------------------------------------------- invoice document (HTML used for preview, print & PDF)
+
+DOC_TPL = string.Template(r"""<!doctype html>
+<html><head><meta charset="utf-8"><title>$title</title>
+<style>
+@page{size:A4;margin:12mm 0}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#fff}
+body{font-family:"Segoe UI Variable Text","Segoe UI",Inter,"Helvetica Neue",Arial,"Microsoft YaHei","PingFang SC",sans-serif;
+  color:#1e293b;font-size:12.5px;line-height:1.5;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.page{width:210mm;min-height:297mm;padding:16mm 16mm 12mm;position:relative;display:flex;flex-direction:column;overflow:hidden}
+@media print{.page{min-height:273mm;padding:2mm 16mm 0}}
+.accent-bar{position:absolute;top:0;left:0;right:0;height:5px;background:$accent}
+@media print{.accent-bar{display:none}}
+.head{display:flex;justify-content:space-between;align-items:flex-start;gap:28px}
+.brand img{max-height:60px;max-width:190px;object-fit:contain;display:block;margin-bottom:10px}
+.brand .name{font-size:17px;font-weight:700;color:#0f172a;letter-spacing:-.01em}
+.brand .meta{color:#64748b;font-size:11.5px;white-space:pre-line;margin-top:2px}
+.title{text-align:right;flex-shrink:0}
+.title h1{margin:0;font-size:30px;line-height:1;letter-spacing:.16em;font-weight:800;color:$accent}
+.title .no{color:#334155;font-weight:600;margin-top:8px;font-size:13px}
+.title .draft{display:inline-block;margin-top:6px;font-size:10px;font-weight:700;letter-spacing:.12em;color:#64748b;border:1px solid #cbd5e1;border-radius:99px;padding:1px 10px}
+.panel{display:grid;grid-template-columns:1.25fr 1fr;gap:28px;margin-top:26px;padding:18px 20px;background:$soft;border-radius:12px}
+.lbl{font-size:9.5px;text-transform:uppercase;letter-spacing:.13em;color:#64748b;font-weight:700;margin-bottom:5px}
+.bill .n{font-weight:700;font-size:14px;color:#0f172a}
+.bill .meta{color:#475569;white-space:pre-line}
+.dates{display:grid;grid-template-columns:1fr 1fr;gap:12px 18px;align-content:start}
+.dates .v{font-weight:600;color:#0f172a}
+.dates .due{grid-column:1/-1}
+.dates .due .v{font-size:20px;font-weight:800;color:$accent;letter-spacing:-.01em}
+table.items{width:100%;border-collapse:collapse;margin-top:24px}
+.items th{font-size:9.5px;text-transform:uppercase;letter-spacing:.11em;color:#64748b;text-align:left;padding:0 10px 9px;border-bottom:1.5px solid #0f172a;font-weight:700}
+.items td{padding:11px 10px;border-bottom:1px solid #e2e8f0;vertical-align:top}
+.items tr{page-break-inside:avoid}
+.r{text-align:right;white-space:nowrap}
+.num{color:#94a3b8;width:26px}
+.desc{font-weight:600;color:#0f172a}
+.det{color:#64748b;font-size:11.5px;white-space:pre-line;margin-top:1px}
+.sum{display:flex;justify-content:flex-end;margin-top:14px;page-break-inside:avoid}
+.sum table{width:310px;border-collapse:collapse}
+.sum td{padding:5px 10px}
+.sum td:last-child{text-align:right;font-weight:600;color:#0f172a}
+.sum .tot td{border-top:1.5px solid #0f172a;padding-top:10px;font-size:15px;font-weight:800;color:#0f172a}
+.sum .bal td{background:$accent;color:#fff !important;font-weight:800;font-size:13.5px;padding:9px 10px}
+.sum .bal td:first-child{border-radius:8px 0 0 8px}.sum .bal td:last-child{border-radius:0 8px 8px 0}
+.foot{margin-top:30px;display:grid;grid-template-columns:1fr 1fr;gap:28px;page-break-inside:avoid}
+.foot .txt{white-space:pre-line;color:#475569;font-size:11.5px}
+.end{margin-top:auto;padding-top:26px;text-align:center;color:#94a3b8;font-size:10.5px}
+.stamp{position:absolute;top:118mm;left:50%;transform:translate(-50%,-50%) rotate(-16deg);font-size:92px;font-weight:900;
+  letter-spacing:.12em;color:$stampc;opacity:.13;border:8px solid $stampc;padding:0 30px;border-radius:20px;pointer-events:none}
+</style></head>
+<body><div class="page"><div class="accent-bar"></div>$stamp
+<div class="head">
+  <div class="brand">$logo<div class="name">$company</div><div class="meta">$company_meta</div></div>
+  <div class="title"><h1>$doc_title</h1><div class="no"># $number</div>$draft</div>
+</div>
+<div class="panel">
+  <div class="bill"><div class="lbl">$l_party</div><div class="n">$cust_name</div><div class="meta">$cust_meta</div></div>
+  <div class="dates">
+    <div><div class="lbl">$l_issue</div><div class="v">$issue</div></div>
+    <div><div class="lbl">$l_due</div><div class="v">$due</div></div>
+    <div class="due"><div class="lbl">$l_amount_due</div><div class="v">$amount_due</div></div>
+  </div>
+</div>
+<table class="items"><thead><tr><th class="num">#</th><th>$l_desc</th><th class="r">$l_qty</th><th class="r">$l_price</th><th class="r">$l_amount</th></tr></thead>
+<tbody>$rows</tbody></table>
+<div class="sum"><table>$sum_rows</table></div>
+$foot
+<div class="end">$footer</div>
+</div></body></html>""")
+
+
+# --------------------------------------------------------------------------- PDF (drawn directly, no browser)
+
+FONT_DIR = os.path.join(os.environ.get("WINDIR") or r"C:\Windows", "Fonts")
+
+
+def _font_path(*names):
+    for n in names:
+        for d in (FONT_DIR, "/Library/Fonts", "/System/Library/Fonts", "/usr/share/fonts/truetype/dejavu"):
+            p = os.path.join(d, n)
+            if os.path.isfile(p):
+                return p
+    return None
+
+
+def _rgb(hex_color, default=(3, 94, 87)):
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", hex_color or "")
+    if not m:
+        return default
+    return tuple(int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4))
+
+
+# Words printed on documents, by document language (Settings → doc_lang). English is the key.
+DOC_TEXT = {
+    "ms": {
+        "INVOICE": "INVOIS", "RECEIPT": "RESIT", "DELIVERY ORDER": "NOTA PENGHANTARAN", "DRAFT": "DRAF", "PAID": "DIBAYAR", "VOID": "BATAL",
+        "Bill to": "Bil kepada", "Received from": "Diterima daripada", "Deliver to": "Hantar kepada",
+        "Issue date": "Tarikh invois", "Due date": "Tarikh akhir", "Amount due": "Jumlah perlu dibayar", "Payment date": "Tarikh bayaran",
+        "Invoice": "Invois", "Date": "Tarikh", "Amount received": "Jumlah diterima",
+        "Description": "Perihal", "Qty": "Kuantiti", "Quantity": "Kuantiti", "Price": "Harga", "Amount": "Amaun",
+        "Subtotal": "Jumlah kecil", "Discount": "Diskaun", "Total": "Jumlah", "Paid": "Dibayar", "Balance due": "Baki perlu dibayar",
+        "Invoice total": "Jumlah invois", "Paid to date": "Dibayar setakat ini", "Balance remaining": "Baki",
+        "Payment details": "Butiran pembayaran", "Notes": "Catatan", "Terms & conditions": "Terma & syarat", "Thank you": "Terima kasih",
+        "receipt_thanks": "Kami telah menerima bayaran anda. Sila simpan resit ini untuk rekod anda.",
+        "do_note": "Sila semak barang semasa penghantaran. Tandatangan dan pulangkan satu salinan kepada kami.",
+        "Issued by": "Dikeluarkan oleh", "Received in good order by": "Diterima dalam keadaan baik oleh",
+        "sig_line": "Nama, tandatangan & cop syarikat", "Date:": "Tarikh:", "pay_for": "Bayaran untuk invois {n}",
+        "Reg. No.": "No. Pendaftaran", "Tax ID": "No. Cukai (TIN)", "SST No.": "No. SST", "Passport": "Pasport",
+    },
+    "zh": {
+        "INVOICE": "发票", "RECEIPT": "收据", "DELIVERY ORDER": "送货单", "DRAFT": "草稿", "PAID": "已付款", "VOID": "作废",
+        "Bill to": "客户", "Received from": "付款人", "Deliver to": "收货人",
+        "Issue date": "开具日期", "Due date": "到期日", "Amount due": "应付金额", "Payment date": "付款日期",
+        "Invoice": "发票号", "Date": "日期", "Amount received": "实收金额",
+        "Description": "项目", "Qty": "数量", "Quantity": "数量", "Price": "单价", "Amount": "金额",
+        "Subtotal": "小计", "Discount": "折扣", "Total": "总计", "Paid": "已付", "Balance due": "未付余额",
+        "Invoice total": "发票总额", "Paid to date": "累计已付", "Balance remaining": "剩余余额",
+        "Payment details": "付款方式", "Notes": "备注", "Terms & conditions": "条款与条件", "Thank you": "谢谢",
+        "receipt_thanks": "我们已收到您的付款，请妥善保存此收据。",
+        "do_note": "收货时请检查货品，签名后将一份交回给我们。",
+        "Issued by": "发货人", "Received in good order by": "收货人（货品完好）",
+        "sig_line": "姓名、签名及公司盖章", "Date:": "日期：", "pay_for": "发票 {n} 付款",
+        "Reg. No.": "注册号", "Tax ID": "税号", "SST No.": "SST 注册号", "Passport": "护照",
+    },
+}
+DOC_DEFAULTS = {"receipt_thanks": "We have received your payment. Please keep this receipt for your records.",
+                "do_note": "Please check the goods on delivery. Sign and return one copy to us.",
+                "sig_line": "Name, signature & company stamp", "pay_for": "Payment for invoice {n}"}
+MONTHS_MS = "Jan Feb Mac Apr Mei Jun Jul Ogo Sep Okt Nov Dis".split()
+
+
+def doc_lang(s):
+    return s.get("doc_lang") if s.get("doc_lang") in ("en", "ms", "zh") else "en"
+
+
+def T(s, key, **kw):
+    txt = DOC_TEXT.get(doc_lang(s), {}).get(key) or DOC_DEFAULTS.get(key, key)
+    return txt.format(**kw) if kw else txt
+
+
+def doc_date(s, iso):
+    """A date in the document language: 1 Dec 2026 / 1 Dis 2026 / 2026年12月1日."""
+    try:
+        d = datetime.date.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return "—"
+    lang = doc_lang(s)
+    if lang == "zh":
+        return f"{d.year}年{d.month}月{d.day}日"
+    if lang == "ms":
+        return f"{d.day} {MONTHS_MS[d.month - 1]} {d.year}"
+    return f"{d.day} {d.strftime('%b %Y')}"
+
+
+def company_meta_text(s):
+    """Lines under the business name on every document."""
+    ids = [f"{T(s, 'Reg. No.')} {s['company_reg']}" if s.get("company_reg") else "",
+           f"{T(s, 'Tax ID')} {s['company_tax_id']}" if s.get("company_tax_id") else ""]
+    if s.get("einvoice_enabled") == "1":
+        ids += [f"{T(s, 'SST No.')} {s['company_sst_no']}" if s.get("company_sst_no") else "",
+                f"MSIC {s['company_msic']}" if s.get("company_msic") else ""]
+    return "\n".join(x for x in [
+        s.get("company_address"),
+        " · ".join(x for x in [s.get("company_phone"), s.get("company_email")] if x),
+        s.get("company_website"),
+        " · ".join(x for x in ids if x),
+    ] if x)
+
+
+ID_TYPES = {"BRN": "BRN", "NRIC": "NRIC", "PASSPORT": "Passport", "ARMY": "Army ID"}
+
+
+def customer_meta_text(cust, s, with_contact=True):
+    idt = ID_TYPES.get(cust.get("id_type"), cust.get("id_type") or "ID")
+    ids = [f"{T(s, 'Tax ID')} {cust['tax_id']}" if cust.get("tax_id") else "",
+           f"{T(s, idt)} {cust['id_no']}" if cust.get("id_no") else "",
+           f"{T(s, 'SST No.')} {cust['sst_no']}" if cust.get("sst_no") else ""]
+    return "\n".join(x for x in [
+        cust.get("company") if cust.get("company") and cust.get("company") != cust.get("name") else "",
+        cust.get("address"),
+        " · ".join(x for x in [cust.get("phone"), cust.get("email")] if x) if with_contact else "",
+        " · ".join(x for x in ids if x),
+    ] if x)
+
+
+def invoice_payment_info(inv, s):
+    pay_info = inv.get("payment_info")
+    return s.get("payment_info") if pay_info is None else pay_info  # invoices created before 1.1 use Settings
+
+
+# A document "spec" describes one page layout; invoices, receipts and delivery orders are all drawn from it.
+#   title, number, file_title, badge (small pill under the number), stamp ("PAID"/"VOID")
+#   party_label, party (customer dict), facts [(label, value)] (max 2 per row), big (label, value) or None
+#   columns [(label, width or None for the flexible description column, align, key)]
+#   rows [dict]  - "description"/"details" go in the flexible column, other keys are already-formatted text
+#   totals [(label, value, kind)] with kind n = normal line, t = total line, b = highlighted bar
+#   blocks [(title, text)] two per row under the table, signatures [label, ...] at the end
+
+def invoice_totals(inv, s):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    totals = [(T(s, "Subtotal"), money(inv["subtotal"], sym), "n")]
+    if inv["discount_total"]:
+        lab = f'{T(s, "Discount")} ({inv["discount_value"]:g}%)' if inv["discount_type"] == "percent" else T(s, "Discount")
+        totals.append((lab, "-" + money(inv["discount_total"], sym), "n"))
+    if inv["tax_rate"]:
+        totals.append((f'{inv["tax_label"]} ({inv["tax_rate"]:g}%)', money(inv["tax_total"], sym), "n"))
+    totals.append((T(s, "Total"), money(inv["total"], sym), "t"))
+    if inv["paid_total"]:
+        totals.append((T(s, "Paid"), "-" + money(inv["paid_total"], sym), "n"))
+    totals.append((T(s, "Balance due"), money(inv["balance"], sym), "b"))
+    return totals
+
+
+def invoice_spec(inv, s):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    st = inv["display_status"]
+    rows = [{"no": str(i), "description": it["description"], "details": it["details"], "qty": fmt_qty(it["qty"]),
+             "price": money(it["unit_price"], sym), "amount": money(it["amount"], sym)} for i, it in enumerate(inv["items"], 1)]
+    return {
+        "title": T(s, "INVOICE"), "number": inv["number"], "file_title": pdf_name(inv["number"])[:-4],
+        "badge": T(s, "DRAFT") if st == "draft" else None, "stamp": T(s, st.upper()) if st in ("paid", "void") else None,
+        "stamp_kind": st,
+        "party_label": T(s, "Bill to"), "party": inv["customer"],
+        "facts": [(T(s, "Issue date"), doc_date(s, inv["issue_date"])), (T(s, "Due date"), doc_date(s, inv["due_date"]))],
+        "big": (T(s, "Amount due"), money(inv["balance"], sym)),
+        "columns": [("#", 8.0, "L", "no"), (T(s, "Description"), None, "L", "description"), (T(s, "Qty"), 18.0, "R", "qty"),
+                    (T(s, "Price"), 32.0, "R", "price"), (T(s, "Amount"), 34.0, "R", "amount")],
+        "rows": rows, "totals": invoice_totals(inv, s),
+        "blocks": [(T(s, t), v) for t, v in (("Payment details", invoice_payment_info(inv, s)), ("Notes", inv["notes"]),
+                                             ("Terms & conditions", inv["terms"])) if v],
+        "signatures": None,
+    }
+
+
+def receipt_spec(inv, pay, s):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    # balance right after this payment (later payments are not counted)
+    paid_upto = sum(p["amount"] for p in inv["payments"] if (p["date"], p["id"]) <= (pay["date"], pay["id"]))
+    details = " · ".join(x for x in [pay.get("method"), pay.get("note")] if x)
+    totals = [(T(s, "Invoice total"), money(inv["total"], sym), "n"), (T(s, "Paid to date"), money(paid_upto, sym), "n"),
+              (T(s, "Balance remaining"), money(max(inv["total"] - paid_upto, 0), sym), "n"),
+              (T(s, "Amount received"), money(pay["amount"], sym), "b")]
+    number = pay["receipt_no"] or f"R{pay['id']}"
+    return {
+        "title": T(s, "RECEIPT"), "number": number, "file_title": pdf_name(number)[:-4],
+        "badge": None, "stamp": None, "stamp_kind": None,
+        "party_label": T(s, "Received from"), "party": inv["customer"],
+        "facts": [(T(s, "Payment date"), doc_date(s, pay["date"])), (T(s, "Invoice"), inv["number"])],
+        "big": (T(s, "Amount received"), money(pay["amount"], sym)),
+        "columns": [("#", 8.0, "L", "no"), (T(s, "Description"), None, "L", "description"), (T(s, "Amount"), 40.0, "R", "amount")],
+        "rows": [{"no": "1", "description": T(s, "pay_for", n=inv["number"]), "details": details, "amount": money(pay["amount"], sym)}],
+        "totals": totals,
+        "blocks": [(T(s, "Thank you"), T(s, "receipt_thanks"))],
+        "signatures": None,
+    }
+
+
+def do_spec(inv, s):
+    rows = [{"no": str(i), "description": it["description"], "details": it["details"], "qty": fmt_qty(it["qty"])}
+            for i, it in enumerate(inv["items"], 1)]
+    return {
+        "title": T(s, "DELIVERY ORDER"), "number": inv["do_number"], "file_title": pdf_name(inv["do_number"])[:-4],
+        "badge": None, "stamp": None, "stamp_kind": None,
+        "party_label": T(s, "Deliver to"), "party": dict(inv["customer"]),
+        "facts": [(T(s, "Date"), doc_date(s, today())), (T(s, "Invoice"), inv["number"])],
+        "big": None,
+        "columns": [("#", 8.0, "L", "no"), (T(s, "Description"), None, "L", "description"), (T(s, "Quantity"), 30.0, "R", "qty")],
+        "rows": rows, "totals": [],
+        "blocks": [(T(s, "Notes"), T(s, "do_note"))],
+        "signatures": [T(s, "Issued by"), T(s, "Received in good order by")],
+    }
+
+
+def render_doc_pdf(spec, s):
+    """Draw one document spec as an A4 PDF with fpdf2. Returns bytes."""
+    import base64
+    import logging
+    logging.getLogger("fontTools").setLevel(logging.ERROR)  # quiet harmless font-subsetting notices
+    from fpdf import FPDF
+    from fpdf.enums import XPos, YPos
+
+    accent = _rgb(s.get("accent"))
+    soft = _rgb(hex_soft("#%02x%02x%02x" % accent))
+    INK, TXT, SLATE, MUTED, FAINT, LINE = (15, 23, 42), (30, 41, 59), (71, 85, 105), (100, 116, 139), (148, 163, 184), (226, 232, 240)
+    cust = spec["party"]
+    footer_txt = " · ".join(x for x in [s.get("company_name"), s.get("company_email"), s.get("company_phone")] if x)
+
+    class Doc(FPDF):
+        def footer(self):
+            self.set_y(-12)
+            font(8, color=FAINT)
+            self.cell(0, 4, clean(footer_txt), align="C")
+            self.set_xy(16, -12)
+            self.cell(178, 4, f"{self.page_no()} / {{nb}}", align="R")
+
+    pdf = Doc(unit="mm", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.set_margins(16, 16, 16)
+    pdf.set_title(spec["file_title"])
+    pdf.set_author(s.get("company_name") or APP_NAME)
+    pdf.set_creator(APP_NAME)
+
+    # Fonts: Segoe UI (Windows) with Microsoft YaHei as fallback for Chinese text.
+    reg, bold = _font_path("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"), _font_path("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
+    if reg and bold:
+        pdf.add_font("ui", "", reg)
+        pdf.add_font("ui", "B", bold)
+        fam = "ui"
+        all_text = json.dumps([spec, {k: s.get(k) for k in s if k != "logo"}], ensure_ascii=False)
+        if any(ord(ch) > 0x2FFF for ch in all_text):  # only load the big CJK font when it is needed
+            cjk, cjkb = _font_path("msyh.ttc", "msyh.ttf", "simsun.ttc"), _font_path("msyhbd.ttc", "msyh.ttc", "simsun.ttc")
+            try:
+                if cjk:
+                    pdf.add_font("cjk", "", cjk, collection_font_number=0)
+                    pdf.add_font("cjk", "B", cjkb or cjk, collection_font_number=0)
+                    pdf.set_fallback_fonts(["cjk"], exact_match=False)
+            except Exception:  # noqa - a missing/odd CJK font must never stop the PDF
+                traceback.print_exc()
+        clean = lambda t: str(t or "")
+    else:
+        fam = "helvetica"
+        clean = lambda t: str(t or "").encode("latin-1", "replace").decode("latin-1")
+
+    def font(size, bold=False, color=TXT):
+        pdf.set_font(fam, "B" if bold else "", size)
+        pdf.set_text_color(*color)
+
+    def lh(size, k=1.35):
+        return size * 0.3528 * k
+
+    def cell(x, y, w, txt, size, bold=False, color=TXT, align="L", spacing=0):
+        font(size, bold, color)
+        if spacing:
+            pdf.set_char_spacing(spacing)
+        pdf.set_xy(x, y)
+        pdf.cell(w, lh(size), clean(txt), align=align)
+        if spacing:
+            pdf.set_char_spacing(0)
+
+    def multi(x, y, w, txt, size, bold=False, color=TXT, k=1.35, align="L", dry=False):
+        if not txt:
+            return 0
+        font(size, bold, color)
+        pdf.set_xy(x, y)
+        if dry:
+            return pdf.multi_cell(w, lh(size, k), clean(txt), align=align, dry_run=True, output="HEIGHT")
+        pdf.multi_cell(w, lh(size, k), clean(txt), align=align, new_x=XPos.LEFT, new_y=YPos.NEXT)
+        return pdf.get_y() - y
+
+    cjk_labels = doc_lang(s) == "zh"  # Chinese labels read better a little larger and without letter-spacing
+
+    def label(x, y, txt, w=60, align="L"):
+        cell(x, y, w, txt.upper(), 7.8 if cjk_labels else 6.8, True, MUTED, align, spacing=0.2 if cjk_labels else 0.7)
+
+    L, R = 16.0, 194.0
+    W = R - L
+    BOTTOM = 297 - 20
+
+    def new_page():
+        pdf.add_page()
+        pdf.set_fill_color(*accent)
+        pdf.rect(0, 0, 210, 1.8, style="F")
+        return 16.0
+
+    pdf.add_page()
+    if spec.get("stamp"):  # faint rotated stamp, drawn first so content sits on top
+        word = spec["stamp"]
+        col = (22, 163, 74) if spec.get("stamp_kind") == "paid" else (220, 38, 38)
+        with pdf.local_context(fill_opacity=0.12, stroke_opacity=0.12):
+            with pdf.rotation(16, x=105, y=128):
+                font(70, True, col)
+                pdf.set_char_spacing(4)
+                tw = pdf.get_string_width(word)
+                pdf.set_draw_color(*col)
+                pdf.set_line_width(2.4)
+                pdf.rect(105 - tw / 2 - 9, 128 - 15, tw + 18, 30, style="D", round_corners=True, corner_radius=6)
+                pdf.set_xy(105 - tw / 2 - 2, 128 - 12.5)
+                pdf.cell(tw + 4, 25, word, align="C")
+                pdf.set_char_spacing(0)
+    pdf.set_fill_color(*accent)
+    pdf.rect(0, 0, 210, 1.8, style="F")
+
+    # ---- header
+    y = 16.0
+    yl = y
+    logo = s.get("logo") or ""
+    if logo.startswith("data:image/") and "," in logo:
+        try:
+            raw = base64.b64decode(logo.split(",", 1)[1])
+            from PIL import Image as _Img
+            iw, ih = _Img.open(io.BytesIO(raw)).size
+            h_ = min(15.0, 48.0 * ih / iw)
+            w_ = h_ * iw / ih
+            pdf.image(io.BytesIO(raw), x=L, y=yl, w=w_, h=h_)
+            yl += h_ + 3
+        except Exception:  # noqa - a broken logo should not stop the PDF
+            traceback.print_exc()
+    title = spec["title"]
+    long_title = len(title) > 9  # "DELIVERY ORDER", "NOTA PENGHANTARAN"
+    title_size = 19 if long_title else 24
+    head_w = W - (100 if long_title else 70)
+    yl += multi(L, yl, head_w, s.get("company_name"), 13, True, INK, 1.25)
+    yl += multi(L, yl + 0.5, head_w, company_meta_text(s), 8.5, False, MUTED, 1.4)
+    cell(L, y - 1, W, title, title_size, True, accent, "R", spacing=2.6 if title_size == 24 else 1.6)
+    cell(L, y + 10.5, W, f"# {spec['number']}", 10, True, SLATE, "R")
+    yr = y + 16
+    if spec.get("badge"):
+        font(6.8, True, MUTED)
+        pdf.set_char_spacing(0.7)
+        tw = pdf.get_string_width(spec["badge"]) + 7
+        pdf.set_draw_color(203, 213, 225)
+        pdf.set_line_width(0.25)
+        pdf.rect(R - tw, yr + 0.5, tw, 4.6, style="D", round_corners=True, corner_radius=2.3)
+        pdf.set_xy(R - tw, yr + 0.5)
+        pdf.cell(tw, 4.6, spec["badge"], align="C")
+        pdf.set_char_spacing(0)
+        yr += 6
+    y = max(yl, yr) + 7
+
+    # ---- party / facts panel
+    pad = 6.0
+    lw = W * 0.55 - pad
+    rx = L + W * 0.58
+    cust_meta = customer_meta_text(cust, s)
+    left_h = 5 + multi(L + pad, 0, lw, cust.get("name"), 11, True, INK, 1.3, dry=True) + \
+        (1 + multi(L + pad, 0, lw, cust_meta, 9, False, SLATE, 1.4, dry=True) if cust_meta else 0)
+    panel_h = max(left_h, 30 if spec.get("big") else 12) + pad * 2
+    pdf.set_fill_color(*soft)
+    pdf.rect(L, y, W, panel_h, style="F", round_corners=True, corner_radius=3.5)
+    py = y + pad
+    label(L + pad, py, spec["party_label"])
+    ny = py + 5
+    ny += multi(L + pad, ny, lw, cust.get("name"), 11, True, INK, 1.3)
+    multi(L + pad, ny + 1, lw, cust_meta, 9, False, SLATE, 1.4)
+    cw = (R - pad - rx) / 2
+    for k, (flab, fval) in enumerate(spec["facts"][:2]):
+        label(rx + k * cw, py, flab)
+        cell(rx + k * cw, py + 4.5, cw, fval, 10, True, INK)
+    if spec.get("big"):
+        label(rx, py + 13, spec["big"][0])
+        cell(rx, py + 17.5, R - pad - rx, spec["big"][1], 17, True, accent)
+    y += panel_h + 8
+
+    # ---- line items
+    cols = spec["columns"]
+    flex = W - sum(c[1] for c in cols if c[1])
+    widths = [c[1] if c[1] else flex for c in cols]
+    xs = [L + sum(widths[:i]) for i in range(len(cols))]
+    di = next(i for i, c in enumerate(cols) if c[1] is None)
+
+    def table_head(y):
+        for i, (lab, _, align, _k) in enumerate(cols):
+            if i == 0:
+                label(xs[i] + 1, y, lab, widths[i])
+            elif i == di:
+                label(xs[i] + 2, y, lab, widths[i])
+            else:
+                label(xs[i], y, lab, widths[i] - 2, align)
+        pdf.set_draw_color(*INK)
+        pdf.set_line_width(0.4)
+        pdf.line(L, y + 5.5, R, y + 5.5)
+        return y + 5.5
+
+    y = table_head(y)
+    dw = widths[di] - 4
+    for row in spec["rows"]:
+        dh = multi(xs[di] + 2, 0, dw, row["description"], 9.5, True, INK, 1.3, dry=True)
+        th = multi(xs[di] + 2, 0, dw, row.get("details"), 8.5, False, MUTED, 1.35, dry=True) if row.get("details") else 0
+        row_h = dh + th + 6.5
+        if y + row_h > BOTTOM:
+            y = table_head(new_page())
+        ty = y + 3.3
+        for i, (_lab, _w, align, key) in enumerate(cols):
+            if i == di:
+                multi(xs[i] + 2, ty, dw, row["description"], 9.5, True, INK, 1.3)
+                if th:
+                    multi(xs[i] + 2, ty + dh + 0.3, dw, row["details"], 8.5, False, MUTED, 1.35)
+            elif i == 0:
+                cell(xs[i] + 1, ty, widths[i], row.get(key, ""), 9, False, FAINT)
+            else:
+                cell(xs[i], ty, widths[i] - 2, row.get(key, ""), 9.5, False, TXT, align)
+        y += row_h
+        pdf.set_draw_color(*LINE)
+        pdf.set_line_width(0.2)
+        pdf.line(L, y, R, y)
+
+    # ---- totals
+    if spec["totals"]:
+        need = 6.5 * len(spec["totals"]) + 12
+        if y + 5 + need > BOTTOM:
+            y = new_page()
+        tx, tw_ = R - 84, 84.0
+        y += 5
+        for lab, val, kind in spec["totals"]:
+            if kind == "n":
+                cell(tx + 3, y, 44, lab, 9.5, False, TXT)
+                cell(tx, y, tw_ - 3, val, 9.5, True, INK, "R")
+                y += 6.5
+            elif kind == "t":
+                pdf.set_draw_color(*INK)
+                pdf.set_line_width(0.4)
+                pdf.line(tx, y + 0.5, R, y + 0.5)
+                cell(tx + 3, y + 2.5, 40, lab, 12, True, INK)
+                cell(tx, y + 2.5, tw_ - 3, val, 12, True, INK, "R")
+                y += 10
+            else:
+                y += 1
+                pdf.set_fill_color(*accent)
+                pdf.rect(tx, y, tw_, 9.5, style="F", round_corners=True, corner_radius=2.2)
+                cell(tx + 3, y + 2.4, 44, lab, 10.5, True, (255, 255, 255))
+                cell(tx, y + 2.4, tw_ - 3, val, 10.5, True, (255, 255, 255), "R")
+                y += 9.5
+
+    # ---- payment details / notes / terms (two columns)
+    blocks = spec["blocks"]
+    colw = (W - 10) / 2
+    y += 10
+    for j in range(0, len(blocks), 2):
+        pair = blocks[j:j + 2]
+        hs = [5 + multi(L, 0, colw, v, 8.5, False, SLATE, 1.45, dry=True) for _, v in pair]
+        if y + max(hs) > BOTTOM:
+            y = new_page()
+        for k, (t, v) in enumerate(pair):
+            x = L + k * (colw + 10)
+            label(x, y, t, colw)
+            multi(x, y + 5, colw, v, 8.5, False, SLATE, 1.45)
+        y += max(hs) + 6
+
+    # ---- signature boxes (delivery orders)
+    if spec.get("signatures"):
+        sig_h = 30.0
+        if y + 6 + sig_h > BOTTOM:
+            y = new_page()
+        y += 6
+        n = len(spec["signatures"])
+        gap = 10.0
+        sw = (W - gap * (n - 1)) / n
+        for k, lab in enumerate(spec["signatures"]):
+            x = L + k * (sw + gap)
+            label(x, y, lab, sw)
+            pdf.set_draw_color(*INK)
+            pdf.set_line_width(0.3)
+            pdf.line(x, y + 20, x + sw, y + 20)
+            cell(x, y + 21.5, sw, T(s, "sig_line"), 7.5, False, MUTED)
+            cell(x, y + 25.5, sw, T(s, "Date:"), 7.5, False, MUTED)
+
+    out = pdf.output()
+    return bytes(out)
+
+
+def render_invoice_pdf(inv, s):
+    return render_doc_pdf(invoice_spec(inv, s), s)
+
+
+def esc(s):
+    return html.escape(str(s or ""))
+
+
+def hex_soft(hex_color, alpha=0.07):
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", hex_color or "")
+    if not m:
+        return "#f4f5fb"
+    r, g, b = (int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4))
+    mix = lambda c: int(round(255 - (255 - c) * alpha))
+    return f"#{mix(r):02x}{mix(g):02x}{mix(b):02x}"
+
+
+def render_invoice_doc(inv, s):
+    """The invoice as an HTML page (preview in the app, printing, and the PDF fallback). Same content as the PDF."""
+    accent = s.get("accent") if re.fullmatch(r"#[0-9a-fA-F]{6}", s.get("accent") or "") else "#035e57"
+    sp = invoice_spec(inv, s)
+    cust = inv["customer"]
+    rows = []
+    for r in sp["rows"]:
+        det = f'<div class="det">{esc(r["details"])}</div>' if r["details"] else ""
+        rows.append(f'<tr><td class="num">{r["no"]}</td><td><div class="desc">{esc(r["description"])}</div>{det}</td>'
+                    f'<td class="r">{r["qty"]}</td><td class="r">{r["price"]}</td><td class="r">{r["amount"]}</td></tr>')
+    cls = {"t": ' class="tot"', "b": ' class="bal"', "n": ""}
+    sums = [f'<tr{cls[k]}><td>{esc(lab)}</td><td>{esc(val)}</td></tr>' for lab, val, k in sp["totals"]]
+    foot_parts = [f'<div><div class="lbl">{esc(t)}</div><div class="txt">{esc(v)}</div></div>' for t, v in sp["blocks"]]
+    foot = f'<div class="foot">{"".join(foot_parts)}</div>' if foot_parts else ""
+    stamp = f'<div class="stamp">{esc(sp["stamp"])}</div>' if sp["stamp"] else ""
+    logo = s.get("logo") or ""
+    logo_html = f'<img src="{esc(logo)}" alt="">' if logo.startswith("data:image/") else ""
+    cols = [c[0] for c in sp["columns"]]
+    return DOC_TPL.safe_substitute(
+        title=esc(sp["file_title"]),  # browsers use the title as the "Save as PDF" file name
+        accent=accent, soft=hex_soft(accent), stampc="#16a34a" if sp["stamp_kind"] == "paid" else "#dc2626",
+        stamp=stamp, logo=logo_html, company=esc(s.get("company_name")), company_meta=esc(company_meta_text(s)),
+        doc_title=esc(sp["title"]), number=esc(inv["number"]),
+        draft=f'<div class="draft">{esc(sp["badge"])}</div>' if sp["badge"] else "",
+        l_party=esc(sp["party_label"]), cust_name=esc(cust.get("name")), cust_meta=esc(customer_meta_text(cust, s)),
+        l_issue=esc(sp["facts"][0][0]), issue=esc(sp["facts"][0][1]), l_due=esc(sp["facts"][1][0]), due=esc(sp["facts"][1][1]),
+        l_amount_due=esc(sp["big"][0]), amount_due=esc(sp["big"][1]),
+        l_desc=esc(cols[1]), l_qty=esc(cols[2]), l_price=esc(cols[3]), l_amount=esc(cols[4]),
+        rows="".join(rows), sum_rows="".join(sums), foot=foot,
+        footer=esc(" · ".join(x for x in [s.get("company_name"), s.get("company_email"), s.get("company_phone")] if x)),
+    )
+
+
+# --------------------------------------------------------------------------- HTTP server
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "EazyInvoice"
+
+    def log_message(self, *a):
+        pass
+
+    def send_bytes(self, data, ctype, code=200, headers=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_json(self, obj, code=200, headers=None):
+        self.send_bytes(json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8", code, headers)
+
+    def body(self):
+        if not hasattr(self, "_body"):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > 20 * 1024 * 1024:
+                raise ApiError("Request too large.", 413)
+            raw = self.rfile.read(n) if n else b""
+            try:
+                self._body = json.loads(raw.decode("utf-8")) if raw else {}
+            except ValueError:
+                raise ApiError("Invalid request.")
+            if not isinstance(self._body, dict):
+                raise ApiError("Invalid request.")
+        return self._body
+
+    def session(self):
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ez_session":
+                return v
+        return None
+
+    def authed(self):
+        return not password_set() or self.session() in SESSIONS
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_PUT(self):
+        self.dispatch("PUT")
+
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def dispatch(self, method):
+        self.__dict__.pop("_body", None)  # handler object is reused across keep-alive requests
+        u = urllib.parse.urlparse(self.path)
+        path, q = u.path, urllib.parse.parse_qs(u.query)
+        try:
+            host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if host not in ("127.0.0.1", "localhost"):
+                raise ApiError("Forbidden", 403)
+            # Block cross-site writes: every write must carry our custom header (forces a CORS preflight we never allow).
+            if method != "GET" and self.headers.get("X-Eazy") != "1":
+                raise ApiError("Forbidden", 403)
+            if method == "GET" and path in ("/", "/index.html"):
+                return self.send_bytes(APP_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            if path == "/api/focus" and method == "POST":
+                return self.send_json({"native": bring_to_front()})
+            if path == "/api/ping":
+                STATE["last_ping"] = time.time()
+                return self.send_json({"app": APP_ID, "version": APP_VERSION})
+            if path == "/api/status":
+                s = get_settings()
+                return self.send_json({"onboarded": s.get("onboarded") == "1",
+                                       "locked": bool(s.get("password_hash")) and self.session() not in SESSIONS,
+                                       "company_name": s.get("company_name"), "logo": s.get("logo"),
+                                       "accent": s.get("accent"), "version": APP_VERSION, "lang": s.get("lang") or "en",
+                                       "migrated": bool(STATE.pop("migrated_from", None)),
+                                       "updated": bool(STATE.pop("just_updated", False))})
+            if path == "/api/onboard" and method == "POST":
+                if get_settings().get("onboarded") == "1":
+                    raise ApiError("Already set up.")
+                b = self.body()
+                if not str(b.get("company_name") or "").strip():
+                    raise ApiError("Business name is required.")
+                put_settings({k: b[k] for k in PUBLIC_SETTING_KEYS if k in b})
+                headers = {}
+                if b.get("password"):
+                    set_password(b["password"])
+                    tok = secrets.token_urlsafe(32)
+                    SESSIONS.add(tok)
+                    headers["Set-Cookie"] = f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"
+                put_settings({"onboarded": "1"})
+                return self.send_json({"ok": True}, headers=headers)
+            if path == "/api/login" and method == "POST":
+                time.sleep(0.4)
+                if not check_password(self.body().get("password") or ""):
+                    raise ApiError("Wrong password. Please try again.", 401)
+                tok = secrets.token_urlsafe(32)
+                SESSIONS.add(tok)
+                return self.send_json({"ok": True}, headers={"Set-Cookie": f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"})
+            if path == "/api/logout" and method == "POST":
+                SESSIONS.discard(self.session())
+                return self.send_json({"ok": True}, headers={"Set-Cookie": "ez_session=; Max-Age=0; Path=/"})
+            m = re.fullmatch(r"/doc/invoice/(\d+)", path)
+            if m and method == "GET":
+                pt = q.get("pt", [None])[0]
+                if not (self.authed() or (pt and pt in PRINT_TOKENS)):
+                    raise ApiError("Locked", 401)
+                with DB() as c:
+                    inv = load_invoice(c, int(m.group(1)))
+                return self.send_bytes(render_invoice_doc(inv, get_settings()).encode("utf-8"), "text/html; charset=utf-8")
+            if not path.startswith("/api/"):
+                raise ApiError("Not found", 404)
+            if not self.authed():
+                raise ApiError("Locked", 401)
+            for meth, rx, fn in ROUTES:
+                if meth == method:
+                    mm = re.fullmatch(rx, path)
+                    if mm:
+                        res = fn(self, q, *mm.groups())
+                        if res is not None:
+                            self.send_json(res)
+                        return
+            raise ApiError("Not found", 404)
+        except ApiError as e:
+            self.send_json({"error": str(e)}, e.code)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+        except Exception as e:  # noqa
+            traceback.print_exc()
+            try:
+                self.send_json({"error": f"Unexpected error: {e}"}, 500)
+            except Exception:
+                pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def ping_existing(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=1.5) as r:
+            return json.loads(r.read().decode()).get("app") == APP_ID
+    except Exception:
+        return False
+
+
+def focus_existing(port):
+    """Ask the copy that is already running to bring its window to the front. True if it has a native window."""
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/focus", method="POST", data=b"{}",
+                                     headers={"X-Eazy": "1", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=2) as r:
+            return bool(json.loads(r.read().decode()).get("native"))
+    except Exception:
+        return False
+
+
+def open_ui(url):
+    """Browser mode (used when the native window is not available): Edge/Chrome in app mode, else the default browser."""
+    browser = find_browser()
+    if browser and os.name == "nt" and "--browser-tab" not in sys.argv:
+        try:
+            subprocess.Popen([browser, f"--app={url}", "--window-size=1380,900"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except OSError:
+            pass
+    webbrowser.open(url)
+
+
+def watchdog():
+    """Browser mode without a console: quit a few minutes after the app window is closed."""
+    last_tick = time.time()
+    while True:
+        time.sleep(10)
+        now = time.time()
+        if now - last_tick > 60:  # computer was asleep: don't count that time
+            STATE["last_ping"] = now
+        last_tick = now
+        if STATE["last_ping"] and now - STATE["last_ping"] > 240:
+            STATE["server"].shutdown()
+            return
+
+
+# --------------------------------------------------------------------------- native window (pywebview + Microsoft Edge WebView2)
+
+class NativeBridge:
+    """Functions the page can call as window.pywebview.api.* when it runs in the native window."""
+
+    def save_file(self, name, b64, desc="File", ext=""):
+        """Show the Windows "Save as" dialog and write the file. Returns the saved path, or None if cancelled."""
+        import base64
+        import webview
+        win = STATE.get("window")
+        ext = (ext or os.path.splitext(name)[1] or "").lstrip(".")
+        types = (f"{desc} (*.{ext})", "All files (*.*)") if ext else ("All files (*.*)",)
+        mode = webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG
+        folder = os.path.join(os.path.expanduser("~"), "Documents")
+        res = win.create_file_dialog(mode, directory=folder if os.path.isdir(folder) else "", save_filename=name, file_types=types)
+        if not res:
+            return None
+        path = res[0] if isinstance(res, (list, tuple)) else res
+        if ext and not path.lower().endswith("." + ext.lower()):
+            path += "." + ext
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(b64))
+        return path
+
+    def quit(self):
+        threading.Thread(target=close_window, daemon=True).start()
+
+
+def close_window():
+    time.sleep(0.2)
+    win = STATE.get("window")
+    if win:
+        win.destroy()
+
+
+def bring_to_front():
+    win = STATE.get("window")
+    if not win:
+        return False
+    try:
+        win.restore()
+        win.show()
+        win.on_top = True  # briefly on top so it really comes to the front
+        time.sleep(0.3)
+        win.on_top = False
+    except Exception:  # noqa
+        traceback.print_exc()
+    return True
+
+
+def smoke_test(win, out):
+    """--smoke-test <file>: used by the Windows build check. Waits for the page, checks it, writes JSON, closes."""
+    res = {"ok": False}
+    try:
+        for _ in range(60):
+            ready = win.evaluate_js("!!document.querySelector('#obName, #main')")
+            bridge = win.evaluate_js("!!(window.pywebview && window.pywebview.api && window.pywebview.api.save_file)")
+            if ready and bridge:
+                break
+            time.sleep(0.5)
+        res.update(page=bool(ready), bridge=bool(bridge), title=win.evaluate_js("document.title"),
+                   lang_switch=bool(win.evaluate_js("!!document.querySelector('[data-lang=zh]')")),
+                   status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
+        res["ok"] = res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION
+    except Exception as e:  # noqa
+        res["error"] = repr(e)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(res, f, indent=2)
+    win.destroy()
+
+
+def webview_available():
+    try:
+        import webview  # noqa: F401
+        return True
+    except Exception:  # noqa
+        return False
+
+
+def run_native_window(url):
+    """Show the app in its own window. Returns False when pywebview / WebView2 is not available (use the browser)."""
+    try:
+        import webview
+    except Exception:  # noqa - not installed (running from source without it)
+        return False
+    smoke = _arg("--smoke-test")
+    try:
+        win = webview.create_window(APP_NAME, url, width=1380, height=900, min_size=(1024, 680), js_api=NativeBridge(),
+                                    text_select=True, background_color="#f5f6fa")
+        STATE["window"] = win
+        if smoke:
+            win.events.loaded += lambda: threading.Thread(target=smoke_test, args=(win, smoke), daemon=True).start()
+        webview.start(gui="edgechromium" if os.name == "nt" else None)
+        return True
+    except Exception:  # noqa - e.g. the WebView2 runtime is missing: fall back to the browser
+        traceback.print_exc()
+        STATE.pop("window", None)
+        return False
+
+
+def main():
+    port = DEFAULT_PORT
+    if "--port" in sys.argv:  # e.g. --port 8799, to run a second copy side by side
+        try:
+            port = int(sys.argv[sys.argv.index("--port") + 1])
+        except (IndexError, ValueError):
+            pass
+    try:
+        srv = Server(("127.0.0.1", port), Handler)
+    except OSError:
+        if ping_existing(port):  # already running: show that window instead of starting a second copy
+            if not focus_existing(port):
+                open_ui(f"http://127.0.0.1:{port}/")
+            return
+        srv = Server(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+    STATE["server"], STATE["port"] = srv, port
+    # Only the running instance touches the data (another copy just showed the existing window above).
+    try:
+        STATE["migrated_from"] = migrate_legacy_db()
+    except Exception:  # noqa - never block start-up; the old file stays where it was
+        traceback.print_exc()
+    init_db()
+    try:
+        auto_backup()
+    except Exception:  # noqa
+        traceback.print_exc()
+    after_update = "--after-update" in sys.argv
+    if after_update:
+        STATE["just_updated"] = True
+    threading.Thread(target=cleanup_old_exe, daemon=True).start()
+    url = f"http://127.0.0.1:{port}/"
+    if sys.stdout:
+        print(f"\n  {APP_NAME} {APP_VERSION} is running at {url}")
+        print(f"  Data file: {DB_PATH}\n")
+
+    # Native window (default): closing it ends the app. Browser mode: --browser, or when the window cannot open.
+    if "--browser" not in sys.argv and "--no-browser" not in sys.argv and webview_available():
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        if run_native_window(url):
+            srv.shutdown()
+            srv.server_close()
+            return
+        srv.shutdown()  # window could not open: serve on this thread and use the browser instead
+    if not sys.stdout:
+        threading.Thread(target=watchdog, daemon=True).start()
+    if after_update and "--browser" in sys.argv:
+        # The browser window that started the update reloads by itself; open a new one only if nobody shows up.
+        threading.Timer(10, lambda: None if STATE["last_ping"] else open_ui(url)).start()
+    elif "--no-browser" not in sys.argv:
+        threading.Timer(0.5, open_ui, args=(url,)).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+# --------------------------------------------------------------------------- front-end (single page app)
+
+APP_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Eazy Invoice</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100' fill='%23035e57'%3E%3Cpath fill-rule='evenodd' d='M18 10H64L82 28V30H40V42H72V58H40V70H82V90H18Z M61.5 14.5L73.5 26.5H61.5Z'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --accent:#035e57;--accent-ink:#fff;
+  --accent-soft:color-mix(in srgb,var(--accent) 10%,#fff);
+  --accent-softer:color-mix(in srgb,var(--accent) 5%,#fff);
+  --bg:#f5f6fa;--panel:#fff;--ink:#0f172a;--ink-2:#334155;--muted:#64748b;--faint:#94a3b8;
+  --line:#e8eaf1;--line-2:#f0f2f7;
+  --green:#16a34a;--green-soft:#e9f8ef;--red:#e11d48;--red-soft:#fdecf0;--amber:#d97706;--amber-soft:#fdf3e2;
+  --blue:#2563eb;--blue-soft:#e8f0fe;
+  --r:14px;--shadow:0 1px 2px rgba(15,23,42,.04),0 4px 16px rgba(15,23,42,.04);
+  --shadow-lg:0 20px 60px rgba(15,23,42,.18);
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{font-family:Inter,"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);font-size:14px;
+  -webkit-font-smoothing:antialiased;font-feature-settings:"cv11","ss01"}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:inherit;text-decoration:none}
+h1,h2,h3{margin:0;letter-spacing:-.02em}
+::selection{background:var(--accent-soft)}
+
+/* layout */
+.app{display:grid;grid-template-columns:252px 1fr;min-height:100vh}
+.side{background:var(--panel);border-right:1px solid var(--line);padding:20px 14px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.logo{display:flex;align-items:center;gap:11px;padding:4px 10px 22px}
+.logo-mark{width:38px;height:38px;flex-shrink:0;color:#035e57;display:grid;place-items:center}
+.logo-mark svg{width:100%;height:100%;display:block}
+.logo b{font-size:15.5px;letter-spacing:-.02em;display:block}
+.logo small{color:var(--muted);font-size:11.5px}
+.nav a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:10px;color:var(--ink-2);font-weight:500;transition:.15s}
+.nav a:hover{background:var(--line-2)}
+.nav a.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nav a svg{opacity:.85}
+.nav .sec{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600;padding:16px 12px 6px}
+.side-foot{margin-top:auto;border-top:1px solid var(--line);padding-top:14px}
+.biz{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:12px}
+.biz .av{width:34px;height:34px;border-radius:10px;background:var(--line-2);display:grid;place-items:center;font-weight:700;color:var(--muted);overflow:hidden;flex-shrink:0}
+.biz .av img{width:100%;height:100%;object-fit:contain;background:#fff}
+.biz .nm{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.biz .sub{font-size:11.5px;color:var(--muted)}
+.side-actions{display:flex;gap:6px;padding:8px 6px 0}
+.side-actions button{flex:1}
+
+.main{min-width:0}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:26px 36px 0;max-width:1260px;margin:0 auto;flex-wrap:wrap}
+.top h1{font-size:25px;font-weight:700}
+.top .crumb{color:var(--muted);font-size:13px;display:flex;align-items:center;gap:4px;margin-bottom:4px}
+.top .crumb a:hover{color:var(--accent)}
+.actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.content{padding:22px 36px 60px;max-width:1260px;margin:0 auto}
+
+/* components */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;padding:0 15px;border-radius:10px;border:1px solid var(--line);
+  background:var(--panel);font-weight:600;font-size:13.5px;cursor:pointer;transition:.15s;white-space:nowrap;color:var(--ink-2)}
+.btn:hover{border-color:#d5d9e4;background:#fafbfd}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);box-shadow:0 4px 14px color-mix(in srgb,var(--accent) 28%,transparent)}
+.btn.primary:hover{filter:brightness(1.07)}
+.btn.ghost{border-color:transparent;background:transparent}
+.btn.ghost:hover{background:var(--line-2)}
+.btn.danger{color:var(--red)}
+.btn.danger:hover{background:var(--red-soft);border-color:#f7c6d2}
+.btn.sm{height:32px;padding:0 11px;font-size:12.5px;border-radius:9px}
+.btn[disabled]{opacity:.55;pointer-events:none}
+.icon-btn{width:34px;height:34px;display:inline-grid;place-items:center;border-radius:9px;border:0;background:transparent;cursor:pointer;color:var(--muted)}
+.icon-btn:hover{background:var(--line-2);color:var(--ink)}
+.icon-btn.del:hover{background:var(--red-soft);color:var(--red)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
+.card-h{display:flex;align-items:center;justify-content:space-between;padding:18px 20px 0;gap:10px}
+.card-h h3{font-size:15px;font-weight:650}
+.card-b{padding:18px 20px}
+.muted{color:var(--muted)}
+.chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;white-space:nowrap}
+.chip::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.s-draft{background:#eef0f4;color:#64748b}.s-sent{background:var(--blue-soft);color:var(--blue)}
+.s-partial{background:var(--amber-soft);color:var(--amber)}.s-paid{background:var(--green-soft);color:var(--green)}
+.s-overdue{background:var(--red-soft);color:var(--red)}.s-void{background:#eef0f4;color:#94a3b8;text-decoration:line-through}
+
+/* stats */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.stat{padding:18px 20px;position:relative;overflow:hidden}
+.stat .k{display:flex;align-items:center;gap:8px;color:var(--muted);font-weight:500;font-size:13px}
+.stat .k i{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-style:normal}
+.stat .v{font-size:25px;font-weight:700;letter-spacing:-.03em;margin-top:12px}
+.stat .d{font-size:12.5px;color:var(--muted);margin-top:2px}
+.grid2{display:grid;grid-template-columns:1.6fr 1fr;gap:16px;margin-top:16px}
+
+/* chart */
+.chart{display:flex;align-items:flex-end;gap:14px;height:210px;padding:10px 4px 0}
+/* reports */
+.rbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:12px 14px}
+.rpick{display:flex;gap:6px;align-items:center}
+.rpick .in{height:36px;width:auto}
+.delta{font-size:12px;font-weight:600;margin-top:4px}
+.delta.up{color:var(--green)}.delta.down{color:var(--red)}.delta.flat{color:var(--muted)}
+.rchart{position:relative;height:260px;margin-top:6px}
+.rgrid{position:absolute;left:0;right:0;top:8px;bottom:24px}
+.rgrid div{position:absolute;left:0;right:0;border-top:1px dashed var(--line)}
+.rgrid span{position:absolute;left:0;top:-9px;font-size:11px;color:var(--faint);background:var(--panel);padding-right:6px}
+.rcols{position:absolute;left:52px;right:0;top:8px;bottom:0;display:flex;align-items:stretch}
+.rcol{flex:1;display:flex;flex-direction:column;min-width:0;border-radius:6px;transition:background .12s}
+.rcol:hover{background:var(--accent-softer)}
+.rcol .cb{flex:1;display:flex;align-items:flex-end;justify-content:center;gap:2px;padding:0 1px}
+.rcol .cb span{width:42%;max-width:20px;border-radius:5px 5px 2px 2px;min-height:2px}
+.rcol .cb .a{background:color-mix(in srgb,var(--accent) 24%,#fff)}.rcol .cb .b{background:var(--accent)}
+.rcol small{height:24px;line-height:24px;text-align:center;font-size:11px;color:var(--muted);white-space:nowrap;overflow:visible}
+.hbar{padding:9px 0;border-top:1px solid var(--line-2)}
+.hbar:first-child{border-top:0}
+.hbar .t{display:flex;justify-content:space-between;gap:10px;font-size:13.5px}
+.hbar .t span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hbar .t b{font-weight:600;white-space:nowrap}
+.hbar .s{font-size:12px;color:var(--muted)}
+.hbar .track{height:7px;background:var(--line-2);border-radius:99px;margin-top:6px;overflow:hidden}
+.hbar .track i{display:block;height:100%;border-radius:99px;background:var(--accent)}
+.donut{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.donut .lg{flex:1;min-width:170px;display:flex;flex-direction:column;gap:9px}
+.donut .lg div{display:flex;align-items:center;gap:9px;font-size:13.5px}
+.donut .lg i{width:10px;height:10px;border-radius:3px;flex-shrink:0}
+.donut .lg b{margin-left:auto;font-weight:600}
+.grid-eq{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
+@media (max-width:1100px){.grid-eq{grid-template-columns:1fr}}
+.bar-col{flex:1;display:flex;flex-direction:column;align-items:center;gap:8px;height:100%}
+.bars{flex:1;width:100%;display:flex;align-items:flex-end;justify-content:center;gap:5px}
+.bars span{width:38%;max-width:22px;border-radius:7px 7px 3px 3px;min-height:3px;transition:height .6s cubic-bezier(.2,.8,.2,1)}
+.bars .a{background:color-mix(in srgb,var(--accent) 22%,#fff)}.bars .b{background:var(--accent)}
+.bar-col small{color:var(--muted);font-size:12px}
+.legend{display:flex;gap:16px;font-size:12.5px;color:var(--muted)}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:6px;vertical-align:0}
+
+/* tables */
+.tbl{width:100%;border-collapse:collapse}
+.tbl th{text-align:left;font-size:11.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600;padding:12px 20px;border-bottom:1px solid var(--line);background:#fbfbfd}
+.tbl td{padding:14px 20px;border-bottom:1px solid var(--line-2);white-space:nowrap}
+.tbl tr:last-child td{border-bottom:0}
+.tbl tbody tr.click{cursor:pointer;transition:background .12s}
+.tbl tbody tr.click:hover{background:var(--accent-softer)}
+.tbl .r{text-align:right}
+.tbl .strong{font-weight:600}
+.tbl-wrap{overflow-x:auto}
+.toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.tabs{display:flex;gap:4px;background:var(--line-2);padding:4px;border-radius:11px}
+.tabs button{border:0;background:transparent;padding:6px 13px;border-radius:8px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer}
+.tabs button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(15,23,42,.1)}
+.tabs button .n{font-size:11px;color:var(--faint);margin-left:4px}
+.search{position:relative}
+.search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);color:var(--faint)}
+.search input{padding-left:36px !important;width:260px}
+
+/* forms */
+.f{display:flex;flex-direction:column;gap:6px}
+.f label{font-size:12.5px;font-weight:600;color:var(--ink-2)}
+.f label em{color:var(--red);font-style:normal}
+.f .hint{font-size:12px;color:var(--muted)}
+.in{height:40px;border:1px solid var(--line);border-radius:10px;padding:0 12px;background:#fff;outline:0;transition:.15s;width:100%}
+textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-height:1.5}
+.in:focus{border-color:var(--accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 14%,transparent)}
+.in::placeholder{color:#a8b1c2}
+.row{display:grid;gap:14px}
+.c2{grid-template-columns:1fr 1fr}.c3{grid-template-columns:repeat(3,1fr)}.c4{grid-template-columns:repeat(4,1fr)}
+.span2{grid-column:span 2}
+.switch{position:relative;width:42px;height:24px;flex-shrink:0}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;background:#d6dae3;border-radius:99px;cursor:pointer;transition:.2s}
+.switch span::after{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.switch input:checked+span{background:var(--accent)}
+.switch input:checked+span::after{transform:translateX(18px)}
+
+/* editor */
+.ed-items{width:100%;border-collapse:collapse}
+.ed-items th{font-size:11.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600;text-align:left;padding:0 6px 10px}
+.ed-items td{padding:6px;vertical-align:top}
+.ed-items tr.item td{border-top:1px solid var(--line-2)}
+.ed-items .in{height:38px}
+.ed-items textarea.in{min-height:38px;height:38px;font-size:13px;color:var(--muted)}
+.ed-items .amt{padding-top:15px;text-align:right;font-weight:600;white-space:nowrap}
+.drag{color:var(--faint);padding-top:16px !important;font-size:12px;text-align:center;width:28px}
+.totals{display:flex;flex-direction:column;gap:12px}
+.totals .ln{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.totals .ln .ctl{display:flex;gap:6px;align-items:center}
+.totals .ln .ctl .in{height:34px;width:84px;padding:0 8px}
+.totals .ln .ctl select.in{width:68px}
+.totals .grand{border-top:1px dashed var(--line);padding-top:14px;font-size:20px;font-weight:700;letter-spacing:-.02em}
+.sticky-bar{position:sticky;bottom:0;background:rgba(245,246,250,.85);backdrop-filter:blur(10px);border-top:1px solid var(--line);margin:22px -36px -60px;padding:14px 36px;display:flex;justify-content:flex-end;gap:10px;z-index:5}
+
+/* invoice view */
+.view{display:grid;grid-template-columns:1fr 330px;gap:20px;align-items:start}
+.sheet-wrap{background:#e9ebf2;border-radius:var(--r);padding:26px;overflow:hidden}
+.sheet-scale{transform-origin:top left}
+.sheet{width:794px;background:#fff;border-radius:6px;box-shadow:0 10px 40px rgba(15,23,42,.12);overflow:hidden}
+.sheet iframe{width:794px;height:1123px;border:0;display:block}
+.kv{display:flex;justify-content:space-between;padding:7px 0;font-size:13.5px}
+.kv span:first-child{color:var(--muted)}
+.kv b{font-weight:600}
+.big-bal{font-size:28px;font-weight:700;letter-spacing:-.03em;margin:4px 0 2px}
+.progress{height:7px;background:var(--line-2);border-radius:99px;overflow:hidden;margin:12px 0 6px}
+.progress span{display:block;height:100%;background:var(--green);border-radius:99px}
+.pay{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid var(--line-2);gap:8px}
+.pay .pm{font-size:12px;color:var(--muted)}
+.menu-wrap{position:relative}
+.menu{position:absolute;right:0;top:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-lg);padding:6px;min-width:210px;z-index:30;display:none}
+.menu.open{display:block;animation:pop .14s ease-out}
+.menu button{display:flex;align-items:center;gap:10px;width:100%;border:0;background:transparent;padding:9px 11px;border-radius:8px;cursor:pointer;font-weight:500;font-size:13.5px;color:var(--ink-2);text-align:left}
+.menu button:hover{background:var(--line-2)}
+.menu button.danger{color:var(--red)}
+.menu button.danger:hover{background:var(--red-soft)}
+.menu hr{border:0;border-top:1px solid var(--line-2);margin:5px 0}
+
+/* empty */
+.empty{text-align:center;padding:56px 20px}
+.empty .ill{width:64px;height:64px;border-radius:18px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;margin:0 auto 16px}
+.empty h3{font-size:16px;margin-bottom:6px}
+.empty p{color:var(--muted);margin:0 auto 18px;max-width:360px;line-height:1.55}
+
+/* modal / toast */
+.overlay{position:fixed;inset:0;background:rgba(15,23,42,.38);backdrop-filter:blur(3px);display:grid;place-items:center;z-index:100;padding:20px;animation:fade .15s}
+.modal{background:#fff;border-radius:18px;box-shadow:var(--shadow-lg);width:100%;max-width:480px;max-height:calc(100vh - 40px);display:flex;flex-direction:column;animation:pop .18s cubic-bezier(.2,.9,.3,1.2)}
+.modal.wide{max-width:640px}
+.m-head{display:flex;justify-content:space-between;align-items:center;padding:20px 22px 4px}
+.m-head h3{font-size:17px}
+.m-body{padding:14px 22px;overflow:auto;display:flex;flex-direction:column;gap:14px}
+.m-body p{margin:0;color:var(--muted);line-height:1.55}
+.m-foot{display:flex;justify-content:flex-end;gap:8px;padding:14px 22px 20px}
+.toasts{position:fixed;bottom:22px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;gap:8px;z-index:200;align-items:center}
+.toast{background:#0f172a;color:#fff;padding:11px 16px;border-radius:12px;font-weight:500;font-size:13.5px;box-shadow:var(--shadow-lg);display:flex;align-items:center;gap:9px;animation:up .2s ease-out}
+.toast.err{background:#be123c}
+@keyframes fade{from{opacity:0}}
+@keyframes pop{from{opacity:0;transform:scale(.96) translateY(6px)}}
+@keyframes up{from{opacity:0;transform:translateY(10px)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+.spin{width:16px;height:16px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .7s linear infinite;display:inline-block}
+.loading{display:grid;place-items:center;height:60vh;color:var(--muted)}
+
+/* onboarding & lock */
+.ob{min-height:100vh;display:grid;place-items:center;padding:24px;
+  background:radial-gradient(1200px 600px at 10% -10%,color-mix(in srgb,var(--accent) 22%,transparent),transparent 60%),
+             radial-gradient(900px 500px at 110% 110%,color-mix(in srgb,#ec4899 16%,transparent),transparent 60%),var(--bg)}
+.ob-card{width:100%;max-width:980px;min-height:600px;background:#fff;border-radius:24px;box-shadow:0 30px 80px rgba(15,23,42,.14);display:grid;grid-template-columns:340px 1fr;overflow:hidden}
+.ob-side{background:linear-gradient(160deg,var(--accent),color-mix(in srgb,var(--accent) 50%,#1e1b4b));color:#fff;padding:36px 32px;display:flex;flex-direction:column;position:relative;overflow:hidden}
+.ob-side::after{content:"";position:absolute;width:340px;height:340px;border-radius:50%;background:rgba(255,255,255,.07);right:-140px;bottom:-120px}
+.ob-side::before{content:"";position:absolute;width:200px;height:200px;border-radius:50%;background:rgba(255,255,255,.06);left:-80px;top:40%}
+.ob-side .logo-mark{color:#fff}
+.ob-steps{margin-top:44px;display:flex;flex-direction:column;gap:6px;position:relative;z-index:1}
+.ob-steps div{display:flex;align-items:center;gap:12px;padding:9px 0;opacity:.6;font-weight:500;transition:.2s}
+.ob-steps div.on{opacity:1;font-weight:700}
+.ob-steps div.done{opacity:.9}
+.ob-steps i{width:28px;height:28px;border-radius:50%;border:1.5px solid rgba(255,255,255,.5);display:grid;place-items:center;font-style:normal;font-size:12.5px;font-weight:700}
+.ob-steps .on i{background:#fff;color:var(--accent);border-color:#fff}
+.ob-steps .done i{background:rgba(255,255,255,.22);border-color:transparent}
+.ob-side .note{margin-top:auto;font-size:12.5px;opacity:.75;line-height:1.55;position:relative;z-index:1}
+.ob-main{padding:44px 48px;display:flex;flex-direction:column}
+.ob-main h2{font-size:27px;font-weight:750;margin-bottom:6px}
+.ob-main .lead{color:var(--muted);margin:0 0 28px;line-height:1.6;font-size:14.5px}
+.ob-body{display:flex;flex-direction:column;gap:16px;flex:1}
+.ob-nav{display:flex;justify-content:space-between;align-items:center;margin-top:28px;padding-top:20px;border-top:1px solid var(--line-2)}
+.feat{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.feat div{border:1px solid var(--line);border-radius:14px;padding:16px}
+.feat b{display:block;margin:10px 0 3px;font-size:14px}
+.feat span{color:var(--muted);font-size:13px;line-height:1.5}
+.feat i{width:34px;height:34px;border-radius:10px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center}
+.logo-drop{display:flex;align-items:center;gap:14px}
+.logo-drop .prev{width:64px;height:64px;border-radius:14px;border:1.5px dashed #cfd5e1;display:grid;place-items:center;color:var(--faint);overflow:hidden;background:#fafbfd;flex-shrink:0}
+.logo-drop .prev img{width:100%;height:100%;object-fit:contain}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:16px;border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.opt b{display:block;margin-bottom:2px}
+.opt span{color:var(--muted);font-size:13px}
+.done-ill{width:84px;height:84px;border-radius:26px;background:var(--green-soft);color:var(--green);display:grid;place-items:center;margin-bottom:22px}
+.lock{min-height:100vh;display:grid;place-items:center;background:inherit}
+.lock-card{width:100%;max-width:400px;background:#fff;border-radius:22px;box-shadow:0 30px 80px rgba(15,23,42,.14);padding:38px 34px;text-align:center}
+.lock-card .logo-mark{margin:0 auto 18px;width:64px;height:64px}
+.lock-card h2{font-size:22px;margin-bottom:4px}
+.lock-card p{color:var(--muted);margin:0 0 22px}
+.swatches{display:flex;gap:10px;flex-wrap:wrap}
+.swatches button{width:34px;height:34px;border-radius:50%;border:3px solid #fff;box-shadow:0 0 0 1px var(--line);cursor:pointer}
+.swatches button.on{box-shadow:0 0 0 2px var(--ink)}
+.set-nav{display:flex;flex-direction:column;gap:2px;position:sticky;top:20px}
+.set-nav a{padding:9px 12px;border-radius:9px;color:var(--muted);font-weight:500}
+.set-nav a:hover{background:var(--line-2);color:var(--ink)}
+.set-grid{display:grid;grid-template-columns:200px 1fr;gap:24px;align-items:start}
+.set-sec{margin-bottom:18px;scroll-margin-top:20px}
+.set-sec .card-b{display:flex;flex-direction:column;gap:14px}
+.set-sec .desc{color:var(--muted);font-size:13px;margin-top:3px}
+
+@media (max-width:1100px){.stats{grid-template-columns:repeat(2,1fr)}.grid2,.view{grid-template-columns:1fr}.set-grid{grid-template-columns:1fr}.set-nav{display:none}}
+@media (max-width:860px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}
+  .side .logo{padding:4px 10px}.nav{display:flex;gap:2px;flex-wrap:wrap}.nav .sec,.side-foot{display:none}
+  .top,.content{padding-left:16px;padding-right:16px}.c2,.c3,.c4{grid-template-columns:1fr}.span2{grid-column:auto}
+  .ob-card{grid-template-columns:1fr}.ob-side{display:none}.ob-main{padding:30px 22px}.search input{width:100%}
+  .sticky-bar{margin:22px -16px -60px;padding:14px 16px}}
+@media print{body *{visibility:hidden}}
+
+.lang-pick{display:flex;gap:6px;background:var(--line-2);padding:4px;border-radius:12px;align-self:flex-start;margin:-14px 0 6px}
+.lang-pick button{border:0;background:transparent;padding:7px 14px;border-radius:9px;font-weight:600;font-size:13px;color:var(--muted);cursor:pointer}
+.lang-pick button.on{background:#fff;color:var(--ink);box-shadow:0 1px 3px rgba(15,23,42,.12)}
+.my-badge{display:flex;width:fit-content;align-items:center;gap:6px;background:rgba(255,255,255,.16);border-radius:99px;padding:4px 11px;font-weight:700;font-size:12.5px;margin-bottom:10px;opacity:1}
+/* onboarding preview */
+.ob-prev{border:1px solid var(--line);border-radius:14px;padding:16px 18px;background:linear-gradient(180deg,#fff,var(--accent-softer));box-shadow:var(--shadow)}
+.ob-prev .pv-top{display:flex;justify-content:space-between;gap:16px;align-items:flex-start}
+.ob-prev .pv-top img{max-height:30px;max-width:110px;display:block;margin-bottom:6px;object-fit:contain}
+.ob-prev .pv-top b{display:block;font-size:15px;max-width:330px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ob-prev .pv-top small{color:var(--faint);font-size:11.5px}
+.ob-prev .pv-title{color:var(--accent);font-weight:800;letter-spacing:.14em;font-size:17px;text-align:right}
+.ob-prev .pv-title small{display:block;color:var(--muted);letter-spacing:0;font-size:11.5px;font-weight:600;margin-top:2px}
+.ob-prev .pv-lines{margin:14px 0 10px;display:flex;flex-direction:column;gap:7px}
+.ob-prev .pv-lines i{display:block;height:7px;border-radius:9px;background:var(--line-2)}
+.ob-prev .pv-total{display:flex;justify-content:space-between;align-items:center;background:var(--accent);color:#fff;border-radius:9px;padding:8px 12px;font-size:13px}
+.linkish{border:0;background:none;color:var(--muted);font-size:13px;display:inline-flex;align-items:center;gap:6px;cursor:pointer;padding:2px 0;align-self:flex-start}
+.linkish:hover{color:var(--accent)}
+/* get-started checklist */
+.guide{margin-bottom:16px;overflow:hidden;border-color:color-mix(in srgb,var(--accent) 22%,#fff)}
+.guide .g-head{display:flex;align-items:center;gap:18px;padding:18px 20px;background:linear-gradient(120deg,var(--accent-soft),#fff 75%)}
+.guide .g-head h3{font-size:16px}
+.guide .g-head .muted{font-size:13px;margin-top:2px}
+.guide .g-prog{flex:1;max-width:240px;margin-left:auto;height:8px;border-radius:99px;background:#fff;box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+.guide .g-prog span{display:block;height:100%;background:var(--accent);border-radius:99px;transition:width .4s}
+.guide .g-list{display:grid;grid-template-columns:1fr 1fr;gap:0 24px;padding:6px 20px 14px}
+.guide .g-item{display:flex;align-items:center;gap:13px;padding:12px 0;border-top:1px solid var(--line-2)}
+.guide .g-item>i{width:28px;height:28px;flex-shrink:0;border-radius:50%;display:grid;place-items:center;font-style:normal;font-weight:700;font-size:12.5px;background:var(--line-2);color:var(--muted)}
+.guide .g-item.next>i{background:var(--accent);color:#fff;box-shadow:0 0 0 4px var(--accent-soft)}
+.guide .g-item.done>i{background:var(--green-soft);color:var(--green)}
+.guide .g-txt{flex:1;min-width:0}
+.guide .g-txt b{display:block;font-size:13.5px}
+.guide .g-txt span{display:block;color:var(--muted);font-size:12.5px;margin-top:1px}
+.guide .g-item.done .g-txt b{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--faint)}
+.guide .g-item em{font-style:normal;color:var(--green);font-weight:600;font-size:12.5px}
+@media(max-width:1100px){.guide .g-list{grid-template-columns:1fr}}
+/* invoice view */
+.nudge{border-color:color-mix(in srgb,var(--accent) 25%,#fff);background:var(--accent-softer)}
+.nudge .card-b{display:flex;flex-direction:column;gap:3px;padding:14px 18px}
+.nudge b{display:flex;align-items:center;gap:7px;color:var(--accent)}
+.nudge span{color:var(--ink-2);font-size:13px}
+.issues{margin:0;padding-left:18px;color:var(--ink-2);font-size:13px;line-height:1.7}
+/* send dialog */
+.send-tabs{align-self:flex-start;margin-bottom:2px}
+.send-tabs button{display:inline-flex;align-items:center;gap:6px}
+.send-pane{display:flex;flex-direction:column;gap:14px}
+.send-pane[hidden]{display:none}
+.steps2{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.steps2 .st{display:flex;align-items:center;gap:12px;padding:12px 14px}
+.steps2 .st+.st{border-top:1px solid var(--line-2)}
+.steps2 .st i{width:26px;height:26px;border-radius:50%;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-style:normal;font-weight:700;font-size:12.5px;flex-shrink:0}
+.steps2 .st div{flex:1;min-width:0}
+.steps2 .st b{display:block;font-size:13.5px}
+.steps2 .st span{display:block;color:var(--muted);font-size:12.5px;overflow:hidden;text-overflow:ellipsis}
+.em-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;font-size:13px}
+.em-foot .muted{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+/* settings */
+.adv-box{border:1px dashed color-mix(in srgb,var(--accent) 30%,var(--line));background:var(--accent-softer);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:12px}
+.adv-box[hidden]{display:none}
+.adv-t{font-size:12.5px;font-weight:700;color:var(--ink-2);display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.save-row{display:flex;justify-content:flex-end;margin:-4px 0 22px}
+.btn[hidden]{display:none}
+/* updates */
+.upd-card{display:flex;align-items:center;gap:10px;width:100%;text-align:left;border:1px solid color-mix(in srgb,var(--accent) 30%,#fff);background:var(--accent-soft);color:var(--accent);
+  border-radius:12px;padding:10px 12px;margin-bottom:10px;cursor:pointer;font:inherit}
+.upd-card:hover{filter:brightness(.98)}
+.upd-card b{display:block;font-size:13px;color:var(--ink)}
+.upd-card span{display:block;font-size:12px;color:var(--muted)}
+.notes-box{white-space:pre-line;background:var(--line-2);border-radius:10px;padding:12px 14px;font-size:13px;max-height:220px;overflow:auto;color:var(--ink-2)}
+</style></head>
+<body><div id="root"><div class="loading"><span class="spin"></span></div></div><div class="toasts" id="toasts"></div>
+<script>
+'use strict';
+const ICONS={
+ dash:'<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
+ file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/>',
+ users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+ box:'<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+ gear:'<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
+ plus:'<path d="M12 5v14M5 12h14"/>',
+ search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+ trash:'<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+ edit:'<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+ download:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+ printer:'<path d="M6 9V2h12v7"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>',
+ copy:'<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+ check:'<path d="M20 6 9 17l-5-5"/>',
+ x:'<path d="M18 6 6 18M6 6l12 12"/>',
+ lock:'<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+ send:'<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+ wallet:'<path d="M21 12V7H5a2 2 0 0 1 0-4h14v4"/><path d="M3 5v14a2 2 0 0 0 2 2h16v-5"/><path d="M18 12a2 2 0 0 0 0 4h4v-4Z"/>',
+ back:'<path d="m15 18-6-6 6-6"/>',
+ right:'<path d="m9 18 6-6-6-6"/>',
+ power:'<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>',
+ alert:'<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
+ trend:'<path d="m22 7-8.5 8.5-5-5L2 17"/><path d="M16 7h6v6"/>',
+ clock:'<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+ db:'<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/>',
+ more:'<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+ ban:'<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>',
+ undo:'<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-15-6.7L3 13"/>',
+ image:'<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/>',
+ spark:'<path d="M12 3l1.9 5.8L20 10l-6.1 1.2L12 17l-1.9-5.8L4 10l6.1-1.2z"/>',
+ shield:'<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+ chart:'<path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/>',
+ chat:'<path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/>',
+ mail:'<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
+ refresh:'<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+ help:'<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+ sheet:'<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>',
+ cal:'<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+};
+// Eazy Invoice logo (vector, transparent background; colour follows CSS `color`)
+const LOGO='<svg viewBox="0 0 100 100" fill="currentColor" aria-label="Eazy Invoice"><path fill-rule="evenodd" d="M18 10H64L82 28V30H40V42H72V58H40V70H82V90H18Z M61.5 14.5L73.5 26.5H61.5Z"/></svg>';
+const ic=(n,s=18)=>`<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[n]||''}</svg>`;
+const $=(s,r=document)=>r.querySelector(s);
+const $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let S={};
+
+/* ------------------------------------------------------------------ languages */
+// Screens are written in English. For Bahasa Melayu and 中文 every text that appears on screen is looked up in
+// the tables at the end of this script (exact text first, then the patterns), so the page code stays plain English.
+let LANG='en';
+const LANGS=[['en','English'],['ms','Bahasa Melayu'],['zh','中文']];
+const TR={ms:{},zh:{}},TRX={ms:[],zh:[]};
+function tr(txt){
+  if(LANG==='en'||!txt)return txt;
+  const k=txt.trim();if(!k||!/[A-Za-z]/.test(k))return txt;
+  const d=TR[LANG];let v=d[k];
+  if(v===undefined){for(const [rx,rep] of TRX[LANG]){if(rx.test(k)){v=k.replace(rx,rep);break}}}
+  return v===undefined?txt:txt.replace(k,v);
+}
+const T=tr;  // for strings built in code (toasts, errors)
+const TR_SKIP='script,style,textarea,[data-raw]';
+function trNode(n){
+  if(n.nodeType===3){const p=n.parentElement;if(p&&!p.closest(TR_SKIP)){const v=tr(n.nodeValue);if(v!==n.nodeValue)n.nodeValue=v}return}
+  if(n.nodeType!==1||n.closest(TR_SKIP))return;
+  const w=document.createTreeWalker(n,NodeFilter.SHOW_TEXT);let t;
+  while((t=w.nextNode())){const p=t.parentElement;if(p&&!p.closest(TR_SKIP)){const v=tr(t.nodeValue);if(v!==t.nodeValue)t.nodeValue=v}}
+  [n,...n.querySelectorAll('[placeholder],[title]')].forEach(e=>{['placeholder','title'].forEach(a=>{const o=e.getAttribute&&e.getAttribute(a);if(o){const v=tr(o);if(v!==o)e.setAttribute(a,v)}})});
+}
+new MutationObserver(ms=>{if(LANG==='en')return;for(const m of ms){if(m.type==='characterData')trNode(m.target);else m.addedNodes.forEach(trNode)}})
+  .observe(document.documentElement,{childList:true,subtree:true,characterData:true});
+function setLang(l){LANG=['ms','zh'].includes(l)?l:'en';document.documentElement.lang=LANG==='zh'?'zh-Hans':LANG;if(LANG!=='en')trNode(document.body)}
+
+class Locked extends Error{}
+async function api(method,url,body){
+  let r;
+  try{ r=await fetch(url,{method,headers:{'Content-Type':'application/json','X-Eazy':'1'},body:body!==undefined?JSON.stringify(body):undefined}); }
+  catch(e){ showStopped(); throw new Error('Eazy Invoice is not running.'); }
+  const isJson=(r.headers.get('content-type')||'').includes('json');
+  const d=isJson?await r.json():null;
+  if(r.status===401 && url!=='/api/login'){ renderLock(); throw new Locked('Locked'); }
+  if(!r.ok) throw new Error((d&&d.error)||'Something went wrong.');
+  return d;
+}
+const money=(c)=>{const n=(Number(c)||0)/100;return (n<0?'-':'')+(S.currency_symbol||'')+' '+Math.abs(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})};
+const toCents=v=>Math.round((parseFloat(String(v??'').replace(/,/g,''))||0)*100);
+const fromCents=c=>((Number(c)||0)/100).toFixed(2);
+const MONTHS='Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+const MONTHS_MS='Jan Feb Mac Apr Mei Jun Jul Ogo Sep Okt Nov Dis'.split(' ');
+const fmtDate=d=>{if(!d)return '—';const p=d.split('-');if(LANG==='zh')return `${p[0]}年${+p[1]}月${+p[2]}日`;return `${+p[2]} ${(LANG==='ms'?MONTHS_MS:MONTHS)[+p[1]-1]} ${p[0]}`};
+const iso=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+const today=()=>iso(new Date());
+const addDays=(s,n)=>{const d=new Date(s+'T00:00:00');d.setDate(d.getDate()+(+n||0));return iso(d)};
+const daysBetween=(a,b)=>Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/864e5);
+const LABEL={draft:'Draft',sent:'Sent',partial:'Partially paid',paid:'Paid',overdue:'Overdue',void:'Void'};
+const chip=s=>`<span class="chip s-${s}">${LABEL[s]||s}</span>`;
+const initials=s=>(s||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]).join('').toUpperCase();
+
+function toast(msg,type){
+  const el=document.createElement('div');el.className='toast '+(type||'');
+  el.innerHTML=(type==='err'?ic('alert',16):ic('check',16))+'<span>'+esc(msg)+'</span>';
+  $('#toasts').appendChild(el);setTimeout(()=>{el.style.transition='.3s';el.style.opacity=0;setTimeout(()=>el.remove(),300)},type==='err'?4200:2600);
+  return el;
+}
+function fail(e){ if(!(e instanceof Locked)) toast(e.message,'err'); }
+
+function field(label,name,value,opts={}){
+  const {type='text',req,hint,ph='',cls='',attrs='',options}=opts;
+  let input;
+  if(type==='textarea') input=`<textarea class="in" name="${name}" placeholder="${esc(ph)}" ${attrs}>${esc(value)}</textarea>`;
+  else if(type==='select') input=`<select class="in" name="${name}" ${attrs}>${options.map(o=>`<option value="${esc(o[0])}" ${String(o[0])===String(value)?'selected':''}>${esc(o[1])}</option>`).join('')}</select>`;
+  else input=`<input class="in" type="${type}" name="${name}" value="${esc(value)}" placeholder="${esc(ph)}" ${attrs}>`;
+  return `<div class="f ${cls}"><label>${esc(label)}${req?' <em>*</em>':''}</label>${input}${hint?`<div class="hint">${hint}</div>`:''}</div>`;
+}
+// PDF file name = invoice number (only characters Windows forbids are replaced)
+const pdfName=n=>((n||'').replace(/[\\/:*?"<>|\x00-\x1f]+/g,'-').replace(/^[ .]+|[ .]+$/g,'')||'invoice')+'.pdf';
+// Textarea with a "Save as default" link that stores the text as the preset for new invoices
+function presetField(label,name,settingKey,value,ph){
+  return `<div class="f"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><label>${esc(label)}</label>
+    <button type="button" class="btn sm ghost" data-preset="${name}" data-key="${settingKey}" style="height:26px;padding:0 8px;font-size:12px;color:var(--accent)">${ic('check',13)} Save as default</button></div>
+    <textarea class="in" name="${name}" placeholder="${esc(ph)}">${esc(value)}</textarea></div>`;
+}
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-preset]');if(!b)return;
+  const v=$(`[name="${b.dataset.preset}"]`).value;
+  try{S=await api('PUT','/api/settings',{[b.dataset.key]:v});toast('Saved as default for new invoices')}catch(err){fail(err)}
+});
+function formData(el){const o={};$$('[name]',el).forEach(i=>{o[i.name]=i.type==='checkbox'?i.checked:i.value});return o}
+
+function modal({title,body,ok='Save',onOk,wide,danger,cancel='Cancel'}){
+  const el=document.createElement('div');el.className='overlay';
+  el.innerHTML=`<div class="modal ${wide?'wide':''}"><div class="m-head"><h3>${esc(title)}</h3><button class="icon-btn" data-x>${ic('x')}</button></div>
+   <div class="m-body">${body}</div><div class="m-foot">${cancel?`<button class="btn ghost" data-x>${cancel}</button>`:''}<button class="btn ${danger?'danger':'primary'}" data-ok>${ok}</button></div></div>`;
+  document.body.appendChild(el);
+  const close=()=>{el.remove();document.removeEventListener('keydown',onKey)};
+  const onKey=e=>{if(e.key==='Escape')close();if(e.key==='Enter'&&e.target.tagName==='INPUT'){e.preventDefault();okBtn.click()}};
+  document.addEventListener('keydown',onKey);
+  $$('[data-x]',el).forEach(b=>b.onclick=close);
+  el.addEventListener('mousedown',e=>{if(e.target===el)close()});
+  const okBtn=$('[data-ok]',el);
+  okBtn.onclick=async()=>{okBtn.disabled=true;try{if(await onOk(el)!==false)close()}catch(e){fail(e)}finally{okBtn.disabled=false}};
+  setTimeout(()=>{const f=$('input:not([type=hidden]),select,textarea',el);f&&f.focus()},60);
+  return el;
+}
+function confirmBox(title,msg,ok='Delete',danger=true){
+  return new Promise(res=>{const el=modal({title,body:`<p>${msg}</p>`,ok,danger,onOk:()=>{res(true)}});
+    $$('[data-x]',el).forEach(b=>b.addEventListener('click',()=>res(false)));});
+}
+function emptyState(icon,title,text,btn){return `<div class="empty"><div class="ill">${ic(icon,28)}</div><h3>${title}</h3><p>${text}</p>${btn||''}</div>`}
+
+function applyAccent(c){document.documentElement.style.setProperty('--accent',c||S.accent||'#035e57')}
+let stoppedShown=false;
+function showStopped(){
+  if(stoppedShown)return;stoppedShown=true;
+  const el=document.createElement('div');el.className='overlay';
+  el.innerHTML=`<div class="modal"><div class="m-head"><h3>Eazy Invoice has stopped</h3></div><div class="m-body"><p>The app is no longer running, so changes can't be saved. Open <b>Eazy Invoice</b> again, then reload this window.</p></div>
+  <div class="m-foot"><button class="btn primary" onclick="location.reload()">Reload</button></div></div>`;
+  document.body.appendChild(el);
+}
+setInterval(()=>fetch('/api/ping').catch(()=>showStopped()),30000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)fetch('/api/ping').catch(()=>showStopped())});
+fetch('/api/ping').catch(()=>{});
+
+/* ------------------------------------------------------------------ boot / shell */
+async function boot(){
+  try{
+    const st=await fetch('/api/status').then(r=>r.json());
+    applyAccent(st.accent);
+    if(st.onboarded)setLang(st.lang);
+    if(!st.onboarded) return renderOnboarding();
+    if(st.locked) return renderLock(st);
+    S=await api('GET','/api/settings');applyAccent();
+    renderShell();route();
+    if(st.migrated)setTimeout(()=>toast('Welcome to Eazy Invoice! Your Tommy Invoice data was moved over automatically.'),600);
+    if(st.updated)setTimeout(()=>toast(`Updated to Eazy Invoice ${st.version}`),600);
+    setTimeout(autoUpdateCheck,1500);
+  }catch(e){ if(!(e instanceof Locked)) $('#root').innerHTML=`<div class="loading">${esc(e.message)}</div>`; }
+}
+function renderShell(){
+  const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
+  $('#root').innerHTML=`<div class="app">
+  <aside class="side">
+    <div class="logo"><div class="logo-mark">${LOGO}</div><div><b>Eazy Invoice</b><small>🇲🇾 Made for Malaysia</small></div></div>
+    <nav class="nav">${nav.map(n=>`<a href="#/${n[0]}" data-nav="${n[0]}">${ic(n[1])}<span>${n[2]}</span></a>`).join('')}
+      <div class="sec">Workspace</div><a href="#/settings" data-nav="settings">${ic('gear')}<span>Settings</span></a></nav>
+    <div class="side-foot">
+      <a class="biz" href="#/settings">${S.logo?`<div class="av"><img src="${esc(S.logo)}"></div>`:`<div class="av">${esc(initials(S.company_name))}</div>`}
+        <div style="min-width:0"><div class="nm">${esc(S.company_name||'My business')}</div><div class="sub">${esc(S.currency)} · ${esc(S.currency_symbol)}</div></div></a>
+      <div class="side-actions">
+        ${S.has_password?`<button class="btn sm ghost" id="lockBtn" title="Lock">${ic('lock',15)} Lock</button>`:''}
+        <button class="btn sm ghost" id="quitBtn" title="Quit">${ic('power',15)} Quit</button>
+      </div>
+    </div>
+  </aside>
+  <main class="main" id="main"></main></div>`;
+  showUpdBadge();
+  const lb=$('#lockBtn');if(lb)lb.onclick=async()=>{await api('POST','/api/logout');renderLock()};
+  $('#quitBtn').onclick=async()=>{
+    if(!await confirmBox('Quit Eazy Invoice?','The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.','Quit',false))return;
+    stoppedShown=true;let r={};try{r=await api('POST','/api/shutdown')}catch(e){}
+    if(r.native)return;  // the native window closes by itself
+    $('#root').innerHTML=`<div class="lock"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>See you next time</h2><p>Eazy Invoice has stopped. You can close this window.</p></div></div>`;
+    setTimeout(()=>window.close(),600);
+  };
+}
+function page(title,actions,body,crumb){
+  $('#main').innerHTML=`<div class="top"><div>${crumb?`<div class="crumb">${crumb}</div>`:''}<h1>${title}</h1></div><div class="actions">${actions||''}</div></div><div class="content">${body}</div>`;
+}
+async function route(){
+  if(!$('#main'))return;
+  const h=location.hash.replace(/^#\/?/,'')||'dashboard';
+  const p=h.split('?')[0].split('/');
+  const qs=new URLSearchParams(h.split('?')[1]||'');
+  $$('[data-nav]').forEach(a=>a.classList.toggle('on',a.dataset.nav===p[0]));
+  $('#main').innerHTML='<div class="loading"><span class="spin"></span></div>';
+  window.scrollTo(0,0);
+  try{
+    if(p[0]==='dashboard') await pgDashboard();
+    else if(p[0]==='invoices'&&p[1]==='new') await pgEditor(null,qs);
+    else if(p[0]==='invoices'&&p[1]&&p[2]==='edit') await pgEditor(+p[1]);
+    else if(p[0]==='invoices'&&p[1]) await pgView(+p[1],qs);
+    else if(p[0]==='invoices') await pgInvoices(qs);
+    else if(p[0]==='customers') await pgCustomers();
+    else if(p[0]==='items') await pgItems();
+    else if(p[0]==='reports') await pgReports();
+    else if(p[0]==='settings') await pgSettings();
+    else location.hash='#/dashboard';
+  }catch(e){fail(e)}
+}
+window.addEventListener('hashchange',route);
+document.addEventListener('click',()=>$$('.menu.open').forEach(m=>m.classList.remove('open')));
+
+/* ------------------------------------------------------------------ dashboard */
+async function pgDashboard(){
+  const d=await api('GET','/api/dashboard');const s=d.stats;
+  const hr=new Date().getHours();const greet=hr<12?'Good morning':hr<18?'Good afternoon':'Good evening';
+  const max=Math.max(1,...d.monthly.map(m=>Math.max(m.received,m.invoiced)));
+  const stat=(icon,bg,col,k,v,sub)=>`<div class="card stat"><div class="k"><i style="background:${bg};color:${col}">${ic(icon,16)}</i>${k}</div><div class="v">${v}</div><div class="d">${sub}</div></div>`;
+  page(`${greet} 👋`,`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`,`
+   ${guideCard(d.guide,d.recent)}
+   ${!s.invoice_count?`<div class="card"><div class="card-b">${emptyState('file','Your numbers will show up here','Once you create invoices you will see what is outstanding, overdue and paid — all in one place.',`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} Create your first invoice</a>`)}</div></div>`:`
+   <div class="stats">
+     ${stat('wallet','var(--accent-soft)','var(--accent)','Outstanding',money(s.outstanding),`${s.unpaid_count} unpaid invoice${s.unpaid_count===1?'':'s'}`)}
+     ${stat('alert','var(--red-soft)','var(--red)','Overdue',money(s.overdue),`${s.overdue_count} past due date`)}
+     ${stat('trend','var(--green-soft)','var(--green)','Received this month',money(s.received_month),MONTHS[new Date().getMonth()]+' '+new Date().getFullYear())}
+     ${stat('file','var(--blue-soft)','var(--blue)','Invoiced this year',money(s.invoiced_year),`${s.invoice_count} invoices · ${s.customer_count} customers`)}
+   </div>
+   <div class="grid2">
+     <div class="card"><div class="card-h"><h3>Last 6 months</h3><div class="legend"><span><i style="background:color-mix(in srgb,var(--accent) 22%,#fff)"></i>Invoiced</span><span><i style="background:var(--accent)"></i>Received</span></div></div>
+       <div class="card-b"><div class="chart">${d.monthly.map(m=>`<div class="bar-col"><div class="bars">
+         <span class="a" style="height:${m.invoiced/max*100}%" title="Invoiced ${money(m.invoiced)}"></span><span class="b" style="height:${m.received/max*100}%" title="Received ${money(m.received)}"></span></div><small>${m.label}</small></div>`).join('')}</div></div></div>
+     <div class="card"><div class="card-h"><h3>Needs attention</h3><a class="btn sm ghost" href="#/invoices?f=overdue">View all</a></div><div class="card-b" style="padding-top:8px">
+       ${d.attention.length?d.attention.map(i=>`<a class="pay" href="#/invoices/${i.id}" style="display:flex"><div><div style="font-weight:600">${esc(i.customer_name)}</div><div class="pm">${esc(i.number)} · ${daysBetween(i.due_date,today())} days overdue</div></div><b style="color:var(--red)">${money(i.balance)}</b></a>`).join('')
+       :`<div class="empty" style="padding:30px 10px"><div class="ill" style="background:var(--green-soft);color:var(--green)">${ic('check',26)}</div><h3>All caught up</h3><p style="margin:0">No overdue invoices right now.</p></div>`}
+     </div></div>
+   </div>
+   <div class="card" style="margin-top:16px"><div class="card-h" style="padding-bottom:14px"><h3>Recent invoices</h3><a class="btn sm ghost" href="#/invoices">View all ${ic('right',14)}</a></div>
+     ${d.recent.length?invTable(d.recent):emptyState('file','No invoices yet','Your latest invoices will show up here.')}</div>`}`);
+  bindRows();bindGuide(d.guide,d.recent);
+}
+
+/* ------------------------------------------------------------------ get-started checklist */
+function guideSteps(g,recent){
+  const anyInv=g.draft_id||(recent[0]&&recent[0].id);
+  return [
+    {k:'profile',t:'Add your business details',d:'Address and phone number appear at the top of every invoice.',b:'Add details',act:()=>bizModal()},
+    {k:'payment',t:'Tell customers how to pay you',d:'Your bank account or DuitNow ID, printed on each invoice.',b:'Add payment details',act:()=>payInfoModal()},
+    {k:'customer',t:'Add your first customer',d:'Save their details once; they fill in automatically after that.',b:'Add customer',act:()=>customerModal(null,()=>route())},
+    {k:'invoice',t:'Create your first invoice',d:'Pick the customer, add what you sold. About a minute.',b:'New invoice',act:()=>location.hash='#/invoices/new'},
+    {k:'sent',t:'Send it by WhatsApp or e-mail',d:'Open the invoice and press Send. The PDF is ready in one click.',b:'Send invoice',act:()=>location.hash=anyInv?`#/invoices/${anyInv}?send=1`:'#/invoices/new'},
+    {k:'paid',t:'Record a payment',d:'Mark it paid when the money comes in. A receipt is created for you.',b:'Record payment',act:()=>location.hash=g.unpaid_id?`#/invoices/${g.unpaid_id}?pay=1`:'#/invoices'},
+  ];
+}
+function guideCard(g,recent){
+  if(!g||g.dismissed)return '';
+  const steps=guideSteps(g,recent),done=steps.filter(x=>g[x.k]).length;
+  if(done===steps.length)return '';
+  const next=steps.find(x=>!g[x.k]);
+  return `<div class="card guide" id="guide"><div class="g-head">
+      <div><h3>Get started with Eazy Invoice</h3><div class="muted">${done?`${done} of ${steps.length} done — nice!`:'Six small steps. Do them in any order.'}</div></div>
+      <div class="g-prog"><span style="width:${Math.round(done/steps.length*100)}%"></span></div>
+      <button class="icon-btn" id="gHide" title="Hide this checklist">${ic('x',16)}</button></div>
+    <div class="g-list">${steps.map((x,i)=>`<div class="g-item ${g[x.k]?'done':''} ${x===next?'next':''}">
+      <i>${g[x.k]?ic('check',14):i+1}</i><div class="g-txt"><b>${x.t}</b><span>${x.d}</span></div>
+      ${g[x.k]?'<em>Done</em>':`<button class="btn sm ${x===next?'primary':''}" data-g="${x.k}">${x.b}</button>`}</div>`).join('')}</div></div>`;
+}
+function bindGuide(g,recent){
+  if(!$('#guide'))return;
+  const steps=guideSteps(g,recent);
+  $$('[data-g]').forEach(b=>b.onclick=()=>steps.find(x=>x.k===b.dataset.g).act());
+  $('#gHide').onclick=async()=>{if(!await confirmBox('Hide the checklist?','You can bring it back any time in Settings → Help.','Hide',false))return;
+    try{await api('POST','/api/guide',{dismissed:true});$('#guide').remove()}catch(e){fail(e)}};
+}
+function bizModal(){
+  modal({title:'Your business details',ok:'Save',body:`<p class="muted" style="margin:0">These appear at the top of every invoice, receipt and delivery order.</p>
+    ${field('Address','company_address',S.company_address,{type:'textarea',ph:'Street, postcode, city'})}
+    <div class="row c2">${field('Phone','company_phone',S.company_phone,{ph:'e.g. 012-345 6789'})}${field('E-mail','company_email',S.company_email,{type:'email',ph:'you@business.com'})}</div>
+    <div class="row c2">${field('Registration no.','company_reg',S.company_reg,{ph:'SSM no. (optional)'})}${field('Website','company_website',S.company_website,{ph:'Optional'})}</div>`,
+    onOk:async el=>{const f=formData(el);if(!f.company_address.trim()&&!f.company_phone.trim()&&!f.company_email.trim())throw new Error('Add at least your address and phone number.');
+      S=await api('PUT','/api/settings',f);toast('Business details saved');route()}});
+}
+function payInfoModal(){
+  modal({title:'How customers pay you',ok:'Save',body:`<p class="muted" style="margin:0">Printed on every new invoice and added to WhatsApp / e-mail messages.</p>
+    ${field('Payment details','payment_info',S.payment_info,{type:'textarea',ph:'Maybank 5123 4567 8901\nMaju Trading Sdn Bhd\nDuitNow: 012-345 6789',attrs:'rows="5"'})}
+    <div class="hint muted" style="font-size:12.5px">Tip: bank name, account name and number is enough. You can still change it on each invoice.</div>`,
+    onOk:async el=>{const f=formData(el);if(!f.payment_info.trim())throw new Error('Enter your bank or payment details.');
+      S=await api('PUT','/api/settings',f);toast('Payment details saved');route()}});
+}
+function invTable(rows){
+  return `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th class="r">Amount</th><th class="r">Balance</th><th>Status</th></tr></thead><tbody>
+  ${rows.map(i=>`<tr class="click" data-go="#/invoices/${i.id}"><td class="strong">${esc(i.number)}</td><td>${esc(i.customer_name)}</td><td class="muted">${fmtDate(i.issue_date)}</td><td class="muted">${fmtDate(i.due_date)}</td>
+   <td class="r strong">${money(i.total)}</td><td class="r">${money(i.balance)}</td><td>${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+function bindRows(){$$('[data-go]').forEach(r=>r.onclick=()=>location.hash=r.dataset.go)}
+
+/* ------------------------------------------------------------------ invoices list */
+async function pgInvoices(qs){
+  const all=await api('GET','/api/invoices');
+  let f=qs.get('f')||'all',q='';
+  const groups={all:()=>true,draft:i=>i.display_status==='draft',unpaid:i=>['sent','partial','overdue'].includes(i.display_status),overdue:i=>i.display_status==='overdue',paid:i=>i.display_status==='paid'};
+  const names={all:'All',draft:'Draft',unpaid:'Unpaid',overdue:'Overdue',paid:'Paid'};
+  page('Invoices',`${all.length?`<button class="btn" id="expBtn" title="Export all invoices to Excel (CSV)">${ic('sheet',15)} Export</button>`:''}<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`,`<div class="card">
+    <div class="toolbar"><div class="tabs" id="tabs"></div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search number or customer…"></div></div><div id="list"></div></div>`);
+  const draw=()=>{
+    $('#tabs').innerHTML=Object.keys(groups).map(k=>`<button data-f="${k}" class="${k===f?'on':''}">${names[k]}<span class="n">${all.filter(groups[k]).length}</span></button>`).join('');
+    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;draw()});
+    const ql=q.toLowerCase();
+    const rows=all.filter(groups[f]).filter(i=>!ql||i.number.toLowerCase().includes(ql)||i.customer_name.toLowerCase().includes(ql));
+    $('#list').innerHTML=rows.length?invTable(rows):(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
+      emptyState('file','No invoices yet','Create your first invoice — it only takes a minute.',`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`));
+    bindRows();
+  };
+  $('#q').oninput=e=>{q=e.target.value;draw()};
+  const eb=$('#expBtn');if(eb)eb.onclick=()=>exportCsv('invoices');
+  draw();
+}
+
+/* ------------------------------------------------------------------ invoice editor */
+async function pgEditor(id,qs){
+  const [customers,products]=await Promise.all([api('GET','/api/customers'),api('GET','/api/products')]);
+  let inv;
+  if(id) inv=await api('GET','/api/invoices/'+id);
+  else{
+    const n=await api('GET','/api/next-number');
+    inv={number:n.number,customer_id:qs&&qs.get('customer')||'',issue_date:today(),due_date:addDays(today(),S.default_due_days||14),status:'draft',
+      discount_type:'percent',discount_value:0,tax_label:S.tax_label||'Tax',tax_rate:parseFloat(S.default_tax_rate)||0,
+      notes:S.default_notes||'',terms:S.default_terms||'',items:[]};
+  }
+  let items=(inv.items.length?inv.items:[{description:'',details:'',qty:1,unit_price:0}]).map(i=>({description:i.description,details:i.details||'',qty:String(i.qty),price:fromCents(i.unit_price),class_code:i.class_code||''}));
+  const custOpts=()=>`<option value="">${customers.length?'Select a customer…':'No customers yet — add one'}</option>`+customers.map(c=>`<option value="${c.id}" ${String(c.id)===String(inv.customer_id)?'selected':''}>${esc(c.name)}${c.company&&c.company!==c.name?' — '+esc(c.company):''}</option>`).join('')
+    +`<option value="__new">＋ Add a new customer…</option>`;
+  page(id?`Edit ${esc(inv.number)}`:'New invoice','',`
+  <div class="card"><div class="card-b" style="padding:22px">
+    <div class="row c4">
+      <div class="f span2"><label>Customer <em>*</em></label><div style="display:flex;gap:8px"><select class="in" id="cust">${custOpts()}</select><button class="btn" id="newCust" title="New customer">${ic('plus',16)} New</button></div><div class="hint" id="custInfo"></div></div>
+      ${field('Invoice number','number',inv.number,{req:1})}
+      <div></div>
+      ${field('Issue date','issue_date',inv.issue_date,{type:'date'})}
+      ${field('Due date','due_date',inv.due_date,{type:'date'})}
+      ${field('Payment due in','due_quick','',{type:'select',options:[['','Choose…'],['0','On receipt'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days']]})}
+    </div>
+  </div></div>
+  <div class="card" style="margin-top:16px"><div class="card-h"><h3>Items</h3>${products.length?'<span class="muted" style="font-size:12.5px">Tip: start typing to pick a saved item</span>':''}</div><div class="card-b" style="overflow-x:auto">
+    <table class="ed-items"><thead><tr><th></th><th style="min-width:260px">Description</th><th style="width:90px">Qty</th><th style="width:140px">Price (${esc(S.currency_symbol)})</th><th style="width:130px;text-align:right">Amount</th><th style="width:40px"></th></tr></thead><tbody id="rows"></tbody></table>
+    <datalist id="prodList">${products.map(p=>`<option value="${esc(p.name)}">${money(p.price)}${p.unit?' / '+esc(p.unit):''}</option>`).join('')}</datalist>
+    <button class="btn" id="addRow" style="margin-top:10px">${ic('plus',16)} Add line</button>
+  </div></div>
+  <div class="row c2" style="margin-top:16px;align-items:start">
+    <div class="card"><div class="card-b" style="display:flex;flex-direction:column;gap:14px;padding:22px">
+      ${presetField('Payment details','payment_info','payment_info',inv.payment_info??S.payment_info,'Bank name, account name & number, DuitNow / PayNow…')}
+      ${presetField('Terms & conditions','terms','default_terms',inv.terms,'Payment terms, late fees, etc.')}
+      ${presetField('Notes','notes','default_notes',inv.notes,'Shown on the invoice, e.g. a thank-you note')}
+    </div></div>
+    <div class="card"><div class="card-b totals" style="padding:22px">
+      <div class="ln"><span class="muted">Subtotal</span><b id="tSub"></b></div>
+      <div class="ln"><span class="ctl"><span class="muted">Discount</span><input class="in" id="dval" value="${esc(inv.discount_type==='fixed'?fromCents(inv.discount_value):inv.discount_value)}"><select class="in" id="dtype"><option value="percent">%</option><option value="fixed" ${inv.discount_type==='fixed'?'selected':''}>${esc(S.currency_symbol)}</option></select></span><b id="tDisc"></b></div>
+      <div class="ln"><span class="ctl"><input class="in" id="tlabel" value="${esc(inv.tax_label)}" style="width:84px" title="Tax name"><input class="in" id="trate" value="${esc(inv.tax_rate)}" style="width:64px" title="Tax rate"><span class="muted">%</span></span><b id="tTax"></b></div>
+      <div class="ln grand"><span>Total</span><span id="tTot"></span></div>
+    </div></div>
+  </div>
+  <div class="sticky-bar"><a class="btn ghost" href="${id?'#/invoices/'+id:'#/invoices'}">Cancel</a>
+    ${inv.status==='draft'?`<button class="btn" id="saveDraft">Save as draft</button><button class="btn primary" id="saveSend">${ic('send',15)} Save &amp; mark as sent</button>`
+      :`<button class="btn primary" id="saveDraft">${ic('check',16)} Save changes</button>`}</div>`,
+  `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${id?esc(inv.number):'New'}</span>`);
+
+  const custInfo=()=>{const c=customers.find(c=>String(c.id)===$('#cust').value);$('#custInfo').textContent=c?[c.email,c.phone].filter(Boolean).join(' · ')||'No contact details':''};
+  const addCust=()=>customerModal(null,c=>{customers.push(c);inv.customer_id=c.id;$('#cust').innerHTML=custOpts();custInfo()});
+  $('#cust').onchange=()=>{if($('#cust').value==='__new'){$('#cust').value=inv.customer_id||'';addCust()}else{inv.customer_id=$('#cust').value}custInfo()};custInfo();
+  $('#newCust').onclick=addCust;
+  if(!customers.length&&!id)setTimeout(()=>customerModal(null,c=>{customers.push(c);inv.customer_id=c.id;$('#cust').innerHTML=custOpts();custInfo()},
+    'Add your customer once. Next time, just pick them from the list.'),250);  // first invoice ever: start with the customer
+  $('[name=due_quick]').onchange=e=>{if(e.target.value!=='')$('[name=due_date]').value=addDays($('[name=issue_date]').value||today(),e.target.value)};
+
+  const calc=()=>{
+    let sub=0;items.forEach((it,i)=>{const a=Math.round((parseFloat(it.qty)||0)*toCents(it.price));sub+=a;const c=$(`#amt${i}`);if(c)c.textContent=money(a)});
+    const dt=$('#dtype').value,dv=$('#dval').value;
+    const disc=dt==='fixed'?Math.min(Math.max(toCents(dv),0),sub):Math.round(sub*Math.min(Math.max(parseFloat(dv)||0,0),100)/100);
+    const tax=Math.round((sub-disc)*Math.max(parseFloat($('#trate').value)||0,0)/100);
+    $('#tSub').textContent=money(sub);$('#tDisc').textContent=disc?'-'+money(disc):money(0);$('#tTax').textContent=money(tax);$('#tTot').textContent=money(sub-disc+tax);
+  };
+  const drawRows=()=>{
+    $('#rows').innerHTML=items.map((it,i)=>`<tr class="item"><td class="drag">${i+1}</td>
+      <td><input class="in" data-i="${i}" data-k="description" value="${esc(it.description)}" list="prodList" placeholder="Item or service">
+        <textarea class="in" data-i="${i}" data-k="details" placeholder="Details (optional)" rows="1" style="margin-top:6px">${esc(it.details)}</textarea></td>
+      <td><input class="in" data-i="${i}" data-k="qty" value="${esc(it.qty)}" inputmode="decimal"></td>
+      <td><input class="in" data-i="${i}" data-k="price" value="${esc(it.price)}" inputmode="decimal"></td>
+      <td class="amt" id="amt${i}"></td>
+      <td><button class="icon-btn del" data-del="${i}" title="Remove">${ic('trash',16)}</button></td></tr>`).join('');
+    $$('#rows [data-k]').forEach(el=>{
+      el.oninput=()=>{items[el.dataset.i][el.dataset.k]=el.value;
+        if(el.dataset.k==='description'){const p=products.find(p=>p.name===el.value);if(p){const i=el.dataset.i,it=items[i];it.price=fromCents(p.price);it.class_code=p.class_code||'';if(!it.details)it.details=p.description||'';drawRows();const qn=$(`[data-i="${i}"][data-k=qty]`);qn.focus();qn.select();return}}
+        calc()};
+    });
+    $$('#rows textarea').forEach(t=>{const fit=()=>{t.style.height='38px';t.style.height=Math.max(38,t.scrollHeight+2)+'px'};t.addEventListener('input',fit);fit()});
+    $$('[data-del]').forEach(b=>b.onclick=()=>{items.splice(+b.dataset.del,1);if(!items.length)items.push({description:'',details:'',qty:'1',price:'0.00'});drawRows()});
+    calc();
+  };
+  drawRows();
+  $('#addRow').onclick=()=>{items.push({description:'',details:'',qty:'1',price:'0.00'});drawRows();$(`[data-i="${items.length-1}"][data-k=description]`).focus()};
+  ['dval','dtype','trate'].forEach(x=>$('#'+x).oninput=calc);
+  const save=async(status,btn)=>{
+    const dt=$('#dtype').value;
+    const body={customer_id:$('#cust').value,number:$('[name=number]').value,issue_date:$('[name=issue_date]').value,due_date:$('[name=due_date]').value,
+      discount_type:dt,discount_value:dt==='fixed'?toCents($('#dval').value):parseFloat($('#dval').value)||0,tax_label:$('#tlabel').value,tax_rate:parseFloat($('#trate').value)||0,
+      notes:$('[name=notes]').value,terms:$('[name=terms]').value,payment_info:$('[name=payment_info]').value,
+      items:items.map(i=>({description:i.description,details:i.details,qty:parseFloat(i.qty)||0,unit_price:toCents(i.price),class_code:i.class_code||''}))};
+    if(status)body.status=status;
+    btn.disabled=true;
+    try{const r=await api(id?'PUT':'POST',id?'/api/invoices/'+id:'/api/invoices',body);toast(id?'Invoice saved':'Invoice created');location.hash='#/invoices/'+r.id}
+    catch(e){fail(e)}finally{btn.disabled=false}
+  };
+  $('#saveDraft').onclick=e=>save(inv.status==='draft'?'draft':null,e.currentTarget);
+  const ss=$('#saveSend');if(ss)ss.onclick=e=>save('sent',e.currentTarget);
+}
+
+/* ------------------------------------------------------------------ invoice view */
+async function pgView(id,qs){
+  const inv=await api('GET','/api/invoices/'+id);
+  const st=inv.display_status,open=st!=='paid'&&st!=='void';
+  const pct=inv.total?Math.min(100,Math.round(inv.paid_total/inv.total*100)):0;
+  const sendLabel=st==='overdue'?'Send reminder':st==='partial'?'Send balance':'Send';
+  page(`${esc(inv.number)} &nbsp;${chip(st)}`,`
+    <a class="btn" href="#/invoices/${id}/edit">${ic('edit',15)} Edit</a>
+    <button class="btn" id="printBtn">${ic('printer',15)} Print</button>
+    <button class="btn" id="pdfBtn">${ic('download',15)} PDF</button>
+    ${st!=='void'?`<button class="btn ${st==='draft'?'primary':''}" id="sendBtn">${ic('send',15)} ${sendLabel}</button>`:''}
+    ${open&&st!=='draft'?`<button class="btn primary" id="payBtn">${ic('wallet',15)} Record payment</button>`:''}
+    <div class="menu-wrap"><button class="btn" id="moreBtn" title="More">${ic('more',16)}</button><div class="menu" id="menu">
+      ${inv.status==='draft'?`<button data-act="sent">${ic('check',16)} Mark as sent</button><button data-act="pay">${ic('wallet',16)} Record payment</button>`:''}
+      ${inv.status==='sent'&&!inv.paid_total?`<button data-act="draft">${ic('undo',16)} Back to draft</button>`:''}
+      <button data-act="do">${ic('box',16)} Delivery order (PDF)</button>
+      <button data-act="dup">${ic('copy',16)} Duplicate</button>
+      ${inv.status!=='void'?`<button data-act="void">${ic('ban',16)} Mark as void</button>`:`<button data-act="sent">${ic('undo',16)} Restore invoice</button>`}
+      <hr><button data-act="del" class="danger">${ic('trash',16)} Delete invoice</button></div></div>`,
+  `<div class="view">
+    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/invoice/${id}?v=${Date.now()}"></iframe></div></div></div>
+    <div style="display:flex;flex-direction:column;gap:16px">
+      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by WhatsApp or e-mail — it's marked as sent automatically.</span></div></div>`:''}
+      <div class="card"><div class="card-b">
+        <div class="muted" style="font-size:13px">Balance due</div><div class="big-bal">${money(inv.balance)}</div>
+        <div class="muted" style="font-size:12.5px">${st==='overdue'?`<span style="color:var(--red);font-weight:600">${daysBetween(inv.due_date,today())} days overdue</span>`:st==='paid'?'Fully paid — thank you!':inv.status==='void'?'This invoice is void':`Due ${fmtDate(inv.due_date)}`}</div>
+        <div class="progress"><span style="width:${pct}%"></span></div>
+        <div class="kv"><span>Total</span><b>${money(inv.total)}</b></div>
+        <div class="kv"><span>Paid</span><b style="color:var(--green)">${money(inv.paid_total)}</b></div>
+      </div></div>
+      <div class="card"><div class="card-h"><h3>Payments &amp; receipts</h3>${open?`<button class="btn sm" id="payBtn2">${ic('plus',14)} Add</button>`:''}</div><div class="card-b" style="padding-top:10px">
+        ${inv.payments.length?inv.payments.map(p=>`<div class="pay"><div><b>${money(p.amount)}</b><div class="pm">${fmtDate(p.date)}${p.method?' · '+esc(p.method):''}${p.note?' · '+esc(p.note):''}</div><div class="pm">Receipt ${esc(p.receipt_no)}</div></div>
+          <div style="display:flex"><button class="icon-btn" data-rcpt="${p.id}" title="Download receipt (PDF)">${ic('download',15)}</button><button class="icon-btn" data-rsend="${p.id}" title="Send receipt">${ic('send',15)}</button><button class="icon-btn del" data-delpay="${p.id}" title="Remove payment">${ic('trash',15)}</button></div></div>`).join('')
+          :'<div class="muted" style="font-size:13px;padding:6px 0">No payments yet. When the customer pays, record it here and a receipt is created.</div>'}
+      </div></div>
+      ${inv.einvoice_issues?`<div class="card"><div class="card-h"><h3>LHDN e-Invoice</h3>${inv.einvoice_issues.length?'<span class="chip s-partial">Details missing</span>':'<span class="chip s-paid">Details complete</span>'}</div><div class="card-b" style="padding-top:10px">
+        ${inv.einvoice_issues.length?`<ul class="issues">${inv.einvoice_issues.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:'<div class="muted" style="font-size:13px">All the details MyInvois asks for are filled in.</div>'}
+        <div class="hint muted" style="font-size:12px;margin-top:8px">Eazy Invoice collects these details for you. It does not submit to MyInvois.</div></div></div>`:''}
+      <div class="card"><div class="card-h"><h3>Customer</h3></div><div class="card-b" style="padding-top:10px">
+        <div style="font-weight:600">${esc(inv.customer.name)}</div>
+        <div class="muted" style="font-size:13px;white-space:pre-line;margin-top:4px">${esc([inv.customer.company,inv.contact.email,inv.contact.phone,inv.customer.address].filter(Boolean).join('\n'))}</div>
+        <div class="kv" style="margin-top:10px"><span>Issued</span><b>${fmtDate(inv.issue_date)}</b></div>
+        <div class="kv"><span>Due</span><b>${fmtDate(inv.due_date)}</b></div>
+        ${inv.do_number?`<div class="kv"><span>Delivery order</span><b>${esc(inv.do_number)}</b></div>`:''}
+      </div></div>
+    </div></div>`,
+  `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${esc(inv.number)}</span>`);
+
+  const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
+  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-52;const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
+    let h=1123;try{h=Math.max(1123,frame.contentDocument.documentElement.scrollHeight)}catch(e){}frame.style.height=h+'px';sc.style.height=(h*s)+'px';sc.style.width=(794*s)+'px'};
+  const ro=new ResizeObserver(fit);ro.observe(wrap);frame.onload=fit;
+  $('#printBtn').onclick=()=>{
+    // The print dialog's "Save as PDF" names the file after the window title, so use the invoice number while printing.
+    const oldTitle=document.title;document.title=pdfName(inv.number).slice(0,-4);
+    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open('/doc/invoice/'+id)}
+    finally{setTimeout(()=>{document.title=oldTitle},1000)}
+  };
+  $('#pdfBtn').onclick=e=>savePdf(`/api/invoices/${id}/pdf`,pdfName(inv.number),e.currentTarget);
+  const sendInv=()=>sendModal({title:st==='overdue'?'Send a reminder':'Send invoice '+inv.number,share:`/api/invoices/${id}/share`,pdf:`/api/invoices/${id}/pdf`,
+    email:`/api/invoices/${id}/email`,after:async()=>{if(inv.status==='draft'){await api('POST',`/api/invoices/${id}/shared`);toast('Marked as sent')}route()}});
+  const sb=$('#sendBtn');if(sb)sb.onclick=sendInv;
+  const payModal=()=>modal({title:'Record payment',ok:'Save payment',body:`
+    <div class="row c2">${field('Amount ('+S.currency_symbol+')','amount',fromCents(inv.balance),{req:1,attrs:'inputmode="decimal"'})}${field('Date','date',today(),{type:'date'})}</div>
+    ${field('Method','method','Bank transfer',{type:'select',options:['Bank transfer','DuitNow / QR','Cash','Card','E-wallet','Cheque','Other'].map(x=>[x,x])})}
+    ${field('Note','note','',{ph:'Reference number, etc. (optional)'})}
+    <div class="hint muted" style="font-size:12.5px">${ic('file',13)} A receipt is created automatically. You can send it right after.</div>`,
+    onOk:async el=>{const f=formData(el);const r=await api('POST',`/api/invoices/${id}/payments`,{...f,amount:toCents(f.amount)});toast('Payment recorded');
+      route();const p=r.payments.reduce((a,b)=>b.id>a.id?b:a,r.payments[0]);setTimeout(()=>offerReceipt(p),350)}});
+  ['#payBtn','#payBtn2'].forEach(s=>{const b=$(s);if(b)b.onclick=payModal});
+  $$('[data-rcpt]').forEach(b=>b.onclick=e=>{const p=inv.payments.find(x=>x.id==b.dataset.rcpt);savePdf(`/api/payments/${p.id}/receipt`,pdfName(p.receipt_no),e.currentTarget)});
+  $$('[data-rsend]').forEach(b=>b.onclick=()=>{const p=inv.payments.find(x=>x.id==b.dataset.rsend);sendReceipt(p)});
+  $$('[data-delpay]').forEach(b=>b.onclick=async()=>{if(!await confirmBox('Remove payment?','The invoice balance will go back up by this amount. Its receipt number will not be reused.','Remove'))return;
+    try{await api('DELETE','/api/payments/'+b.dataset.delpay);toast('Payment removed');route()}catch(e){fail(e)}});
+  const menu=$('#menu');
+  $('#moreBtn').onclick=e=>{e.stopPropagation();menu.classList.toggle('open')};
+  $$('[data-act]',menu).forEach(b=>b.onclick=async ev=>{
+    menu.classList.remove('open');const a=b.dataset.act;
+    try{
+      if(a==='sent'||a==='draft'){await api('POST',`/api/invoices/${id}/status`,{status:a});toast(a==='sent'?'Marked as sent':'Moved back to draft');route()}
+      else if(a==='pay')payModal();
+      else if(a==='do'){await savePdf(`/api/invoices/${id}/do`,'delivery-order.pdf',$('#moreBtn'));route()}
+      else if(a==='void'){if(!await confirmBox('Mark as void?','Use this when an invoice was issued by mistake. It stays in your records but no longer counts as money owed.','Mark as void'))return;
+        await api('POST',`/api/invoices/${id}/status`,{status:'void'});toast('Invoice voided');route()}
+      else if(a==='dup'){const r=await api('POST',`/api/invoices/${id}/duplicate`);toast('Copy created as draft');location.hash=`#/invoices/${r.id}/edit`}
+      else if(a==='del'){if(!await confirmBox('Delete this invoice?',`${esc(inv.number)} and its payments will be permanently deleted. This cannot be undone.`))return;
+        await api('DELETE','/api/invoices/'+id);toast('Invoice deleted');location.hash='#/invoices'}
+    }catch(e){fail(e)}
+  });
+  // links from the Get-started checklist: #/invoices/5?send=1 or ?pay=1
+  if(qs&&qs.get('send')&&sb){history.replaceState(null,'',`#/invoices/${id}`);sendInv()}
+  else if(qs&&qs.get('pay')&&open){history.replaceState(null,'',`#/invoices/${id}`);payModal()}
+}
+function offerReceipt(p){
+  modal({title:'Payment recorded',ok:`${ic('send',15)} Send receipt`,cancel:'Not now',body:`<div style="display:flex;gap:14px;align-items:center">
+    <div class="done-ill" style="width:52px;height:52px;border-radius:16px;margin:0">${ic('check',26)}</div>
+    <div><b>Receipt ${esc(p.receipt_no)} is ready.</b><div class="muted" style="font-size:13px;margin-top:2px">Send it to your customer now? You can also find it under Payments &amp; receipts.</div></div></div>`,
+    onOk:()=>{setTimeout(()=>sendReceipt(p),50)}});
+}
+function sendReceipt(p){
+  sendModal({title:'Send receipt '+p.receipt_no,share:`/api/payments/${p.id}/share`,pdf:`/api/payments/${p.id}/receipt`,email:`/api/payments/${p.id}/email`});
+}
+
+/* ------------------------------------------------------------------ PDF download + sending */
+// In the native window, files are saved through the app (Windows "Save as" dialog) instead of the browser.
+const NATIVE=()=>!!(window.pywebview&&window.pywebview.api&&window.pywebview.api.save_file);
+async function nativeSave(name,blob,desc,ext){
+  const b64=await new Promise((res,rej)=>{const fr=new FileReader();fr.onload=()=>res(String(fr.result).split(',')[1]||'');fr.onerror=()=>rej(new Error('Could not read the file.'));fr.readAsDataURL(blob)});
+  const path=await window.pywebview.api.save_file(name,b64,desc||'File',ext||'');
+  if(path)toast('Saved '+String(path).split(/[\\/]/).pop());
+  return !!path;
+}
+// Ask where to save (Windows "Save as"), file name = document number. The PDF is made first so a failure never leaves an empty file.
+async function savePdf(url,fname,btn){
+  const old=btn&&btn.innerHTML;if(btn){btn.disabled=true;btn.innerHTML='<span class="spin"></span>'+(btn.classList.contains('icon-btn')?'':' Creating PDF…')}
+  try{
+    const r=await fetch(url);
+    if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||'Could not create the PDF.')}
+    const cd=r.headers.get('content-disposition')||'';const m=cd.match(/filename\*=UTF-8''([^;]+)/);if(m)fname=decodeURIComponent(m[1]);
+    const blob=await r.blob();
+    if(blob.size<100||blob.type!=='application/pdf')throw new Error('The PDF could not be created. Please try again.');
+    if(NATIVE())return await nativeSave(fname,blob,'PDF document','pdf');
+    let handle=null;
+    if(window.showSaveFilePicker){
+      try{handle=await window.showSaveFilePicker({suggestedName:fname,types:[{description:'PDF document',accept:{'application/pdf':['.pdf']}}]})}
+      catch(err){if(err.name==='AbortError')return false;handle=null}
+    }
+    if(handle){const ws=await handle.createWritable();await ws.write(blob);await ws.close();toast('Saved '+handle.name)}
+    else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=fname;document.body.appendChild(a);a.click();a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href),5000);toast('Saved '+fname+' to Downloads')}
+    return true;
+  }catch(err){fail(err);return false}finally{if(btn){btn.disabled=false;btn.innerHTML=old}}
+}
+// Same rule as the server: local Malaysian numbers (012…) get the 60 country code.
+const waPhone=v=>{let d=String(v||'').replace(/\D/g,'');if(d.startsWith('00'))d=d.slice(2);else if(d.startsWith('0')&&(S.currency||'MYR')==='MYR')d='60'+d.slice(1);return d.length>=8?d:''};
+async function sendModal({title,share,pdf,email,after}){
+  const sh=await api('GET',share);
+  let tab='wa';
+  const el=modal({title,wide:1,ok:'Done',cancel:'',body:`<div class="tabs send-tabs" id="sTabs"><button data-t="wa" class="on">${ic('chat',15)} WhatsApp</button><button data-t="em">${ic('mail',15)} E-mail</button></div>
+    <div id="tWa" class="send-pane">
+      <div class="steps2">
+        <div class="st"><i>1</i><div><b>Save the PDF</b><span>${esc(sh.pdf_name)}</span></div><button class="btn sm" id="sPdf">${ic('download',14)} Save PDF</button></div>
+        <div class="st"><i>2</i><div><b>Open WhatsApp with the message</b><span>Then attach the PDF in the chat (drag it in, or tap the paperclip).</span></div><button class="btn sm primary" id="sWa">${ic('chat',14)} Open WhatsApp</button></div>
+      </div>
+      <div class="row c2" style="grid-template-columns:220px 1fr">${field('WhatsApp number','wa_phone',sh.phone_raw,{ph:'e.g. 012-345 6789',hint:sh.phone?'':'Empty = choose the chat in WhatsApp'})}<div></div></div>
+      ${field('Message','wa_msg',sh.message,{type:'textarea',attrs:'rows="8"'})}
+    </div>
+    <div id="tEm" class="send-pane" hidden>
+      ${field('To','em_to',sh.email,{type:'email',ph:'customer@email.com'})}
+      ${field('Subject','em_sub',sh.subject)}
+      ${field('Message','em_body',sh.message,{type:'textarea',attrs:'rows="8"'})}
+      <div class="em-foot">${sh.smtp_ready?`<span class="muted">${ic('file',14)} ${esc(sh.pdf_name)} is attached automatically.</span><button class="btn primary" id="sEm">${ic('send',15)} Send e-mail</button>`
+        :`<span class="muted">Opens your e-mail app — attach the saved PDF there. <a href="#/settings" id="sSet" style="color:var(--accent);font-weight:600">Send directly with the PDF attached →</a></span>
+          <span style="display:flex;gap:8px;flex-shrink:0"><button class="btn" id="sPdf2">${ic('download',15)} Save PDF</button><button class="btn primary" id="sMail">${ic('mail',15)} Open e-mail app</button></span>`}</div>
+    </div>`,onOk:()=>{}});
+  $('[data-ok]',el).className='btn';
+  let acted=false;
+  const done=async()=>{if(acted)return;acted=true;try{after&&await after()}catch(e){fail(e)}};
+  const sp2=$('#sPdf2',el);if(sp2)sp2.onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
+  $$('#sTabs button',el).forEach(b=>b.onclick=()=>{tab=b.dataset.t;$$('#sTabs button',el).forEach(x=>x.classList.toggle('on',x===b));$('#tWa',el).hidden=tab!=='wa';$('#tEm',el).hidden=tab!=='em'});
+  $('#sPdf',el).onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
+  $('#sWa',el).onclick=async()=>{
+    const ph=waPhone($('[name=wa_phone]',el).value),msg=$('[name=wa_msg]',el).value;
+    try{await api('POST','/api/open-url',{url:`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`});toast('WhatsApp is opening…');done()}catch(e){fail(e)}
+  };
+  const se=$('#sEm',el);if(se)se.onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
+    try{await api('POST',email,{to:$('[name=em_to]',el).value,subject:$('[name=em_sub]',el).value,body:$('[name=em_body]',el).value});toast('E-mail sent');el.remove();acted=false;done()}
+    catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
+  const sm=$('#sMail',el);if(sm)sm.onclick=async()=>{
+    const u=`mailto:${encodeURIComponent($('[name=em_to]',el).value.trim())}?subject=${encodeURIComponent($('[name=em_sub]',el).value)}&body=${encodeURIComponent($('[name=em_body]',el).value)}`;
+    try{await api('POST','/api/open-url',{url:u});toast('Your e-mail app is opening…');done()}catch(e){fail(e)}};
+  const ss=$('#sSet',el);if(ss)ss.onclick=()=>{el.remove();setTimeout(()=>{const t=document.getElementById('mail');t&&t.scrollIntoView()},400)};
+  // closing the dialog after an action refreshes the page (e.g. draft → sent)
+  $$('[data-x],[data-ok]',el).forEach(b=>b.addEventListener('click',()=>{if(acted&&after)route()}));
+  return el;
+}
+
+/* ------------------------------------------------------------------ customers */
+function customerModal(c,onSaved,intro){
+  c=c||{};
+  modal({title:c.id?'Edit customer':intro?'Who is this invoice for?':'New customer',wide:1,ok:c.id?'Save changes':'Add customer',body:`
+    ${intro?`<p class="muted" style="margin:0">${intro}</p>`:''}
+    <div class="row c2">${field('Name','name',c.name,{req:1,ph:'Person or business name'})}${field('Company','company',c.company,{ph:'Optional'})}
+    ${field('Email','email',c.email,{type:'email',ph:'For sending by e-mail'})}${field('Phone','phone',c.phone,{ph:'For WhatsApp, e.g. 012-345 6789'})}</div>
+    ${field('Billing address','address',c.address,{type:'textarea'})}
+    ${S.einvoice_enabled==='1'?`<div class="adv-box"><div class="adv-t">${ic('shield',14)} LHDN e-Invoice details</div>
+      <div class="row c2">${field('TIN (Tax Identification No.)','tax_id',c.tax_id,{ph:'e.g. C1234567890 or IG…'})}${field('SST registration no.','sst_no',c.sst_no,{ph:'If registered'})}
+      ${field('ID type','id_type',c.id_type||'BRN',{type:'select',options:[['BRN','Business reg. no. (BRN)'],['NRIC','MyKad / NRIC'],['PASSPORT','Passport'],['ARMY','Army / police ID']]})}${field('ID number','id_no',c.id_no,{ph:'e.g. 202401012345'})}</div></div>
+      ${field('Private notes','notes',c.notes,{ph:'Only you can see this'})}`
+    :`<div class="row c2">${field('Tax / Registration no.','tax_id',c.tax_id,{ph:'Optional'})}${field('Private notes','notes',c.notes,{ph:'Only you can see this'})}</div>
+      <input type="hidden" name="id_type" value="${esc(c.id_type||'')}"><input type="hidden" name="id_no" value="${esc(c.id_no||'')}"><input type="hidden" name="sst_no" value="${esc(c.sst_no||'')}">`}`,
+    onOk:async el=>{const f=formData(el);const r=await api(c.id?'PUT':'POST',c.id?'/api/customers/'+c.id:'/api/customers',f);toast(c.id?'Customer saved':'Customer added');onSaved&&onSaved(r)}});
+}
+async function pgCustomers(){
+  const list=await api('GET','/api/customers');let q='';
+  page('Customers',`<button class="btn primary" id="addC">${ic('plus',16)} New customer</button>`,`<div class="card">
+    ${list.length?`<div class="toolbar"><div class="muted">${list.length} customer${list.length===1?'':'s'}</div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search customers…"></div></div>`:''}<div id="list"></div></div>`);
+  const draw=()=>{
+    const ql=q.toLowerCase();const rows=list.filter(c=>!ql||[c.name,c.company,c.email,c.phone].join(' ').toLowerCase().includes(ql));
+    $('#list').innerHTML=!list.length?emptyState('users','No customers yet','Add the people and businesses you bill. Their details are filled in automatically on each invoice.',`<button class="btn primary" id="addC2">${ic('plus',16)} Add your first customer</button>`)
+     :!rows.length?emptyState('search','Nothing found','Try another search term.'):
+     `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:150px"></th></tr></thead><tbody>
+     ${rows.map(c=>`<tr><td><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
+       <div><div class="strong">${esc(c.name)}</div><div class="muted" style="font-size:12.5px">${esc(c.company||'')}</div></div></div></td>
+       <td><div>${esc(c.email||'—')}</div><div class="muted" style="font-size:12.5px">${esc(c.phone||'')}</div></td>
+       <td class="r">${c.invoice_count}</td><td class="r strong" style="${c.outstanding?'color:var(--amber)':''}">${money(c.outstanding)}</td>
+       <td class="r"><a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
+    const a2=$('#addC2');if(a2)a2.onclick=()=>customerModal(null,()=>route());
+    $$('[data-edit]').forEach(b=>b.onclick=()=>customerModal(list.find(c=>c.id==b.dataset.edit),()=>route()));
+    $$('[data-del]').forEach(b=>b.onclick=async()=>{const c=list.find(c=>c.id==b.dataset.del);
+      if(!await confirmBox('Delete customer?',`${esc(c.name)} will be removed permanently.`))return;
+      try{await api('DELETE','/api/customers/'+c.id);toast('Customer deleted');route()}catch(e){fail(e)}});
+  };
+  $('#addC').onclick=()=>customerModal(null,()=>route());
+  const qi=$('#q');if(qi)qi.oninput=e=>{q=e.target.value;draw()};
+  draw();
+}
+
+/* ------------------------------------------------------------------ reports */
+// Ask where to save (Windows "Save as"), then write the file. The dialog must open before any await.
+async function saveAs(name,mime,ext,desc,makeBlob){
+  if(NATIVE())return nativeSave(name,await makeBlob(),desc,ext);
+  let handle=null;
+  if(window.showSaveFilePicker){
+    try{handle=await window.showSaveFilePicker({suggestedName:name,types:[{description:desc,accept:{[mime]:[ext]}}]})}
+    catch(err){if(err.name==='AbortError')return false;handle=null}
+  }
+  const blob=await makeBlob();
+  if(handle){const ws=await handle.createWritable();await ws.write(blob);await ws.close();toast('Saved '+handle.name)}
+  else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;document.body.appendChild(a);a.click();a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),5000);toast('Saved '+name+' to Downloads')}
+  return true;
+}
+const compact=c=>{const n=(c||0)/100,a=Math.abs(n);return a>=1e6?+(n/1e6).toFixed(2)+'M':a>=1e3?+(n/1e3).toFixed(1)+'k':String(+n.toFixed(0))};
+const niceMax=v=>{if(v<=0)return 10000;const n=v/100,p=Math.pow(10,Math.floor(Math.log10(n))),f=n/p;return (f<=1?1:f<=2?2:f<=2.5?2.5:f<=5?5:10)*p*100};
+const STATUS_COLOR={paid:'var(--green)',partial:'var(--amber)',sent:'var(--blue)',overdue:'var(--red)'};
+const STATUS_NAME={paid:'Paid',partial:'Partially paid',sent:'Unpaid (not due)',overdue:'Overdue'};
+const lastDay=(y,m)=>new Date(y,m,0).getDate();
+const RS_KEY='eazy.reports.v1';
+
+async function pgReports(){
+  const now=new Date(),thisMonth=iso(now).slice(0,7),thisYear=now.getFullYear();
+  let st={mode:'month',month:thisMonth,year:thisYear,from:addDays(today(),-29),to:today()};
+  try{Object.assign(st,JSON.parse(localStorage.getItem(RS_KEY))||{})}catch(e){}
+  let data=null;
+  page('Reports',`<button class="btn" id="csvBtn">${ic('download',15)} Export CSV</button>`,`
+    <div class="card"><div class="rbar">
+      <div class="tabs" id="rMode"><button data-m="month">Monthly</button><button data-m="year">Yearly</button><button data-m="custom">Custom</button></div>
+      <div class="rpick" id="rPick"></div>
+      <div class="muted" id="rRange" style="margin-left:auto;font-size:13px;display:flex;align-items:center;gap:6px"></div>
+    </div></div>
+    <div id="rBody" style="margin-top:16px"><div class="loading" style="height:40vh"><span class="spin"></span></div></div>`);
+
+  const range=()=>{
+    if(st.mode==='month'){const [y,m]=st.month.split('-').map(Number);return [`${st.month}-01`,`${st.month}-${String(lastDay(y,m)).padStart(2,'0')}`]}
+    if(st.mode==='year')return [`${st.year}-01-01`,`${st.year}-12-31`];
+    return st.from<=st.to?[st.from,st.to]:[st.to,st.from];
+  };
+  const shiftMonth=(s,n)=>{let [y,m]=s.split('-').map(Number);m+=n;while(m<1){m+=12;y--}while(m>12){m-=12;y++}return `${y}-${String(m).padStart(2,'0')}`};
+  const drawPick=()=>{
+    $$('#rMode button').forEach(b=>b.classList.toggle('on',b.dataset.m===st.mode));
+    const p=$('#rPick');
+    if(st.mode==='month'){
+      p.innerHTML=`<button class="icon-btn" data-step="-1" title="Previous month">${ic('back',16)}</button><input class="in" type="month" id="rMonth" value="${st.month}" max="${thisMonth}"><button class="icon-btn" data-step="1" title="Next month">${ic('right',16)}</button>
+        ${st.month!==thisMonth?`<button class="btn sm ghost" id="rNow">This month</button>`:''}`;
+      $('#rMonth').onchange=e=>{if(e.target.value){st.month=e.target.value;go()}};
+      $$('[data-step]',p).forEach(b=>b.onclick=()=>{st.month=shiftMonth(st.month,+b.dataset.step);go()});
+      const n=$('#rNow');if(n)n.onclick=()=>{st.month=thisMonth;go()};
+    }else if(st.mode==='year'){
+      const years=[];for(let y=thisYear+1;y>=thisYear-9;y--)years.push(y);
+      p.innerHTML=`<button class="icon-btn" data-step="-1" title="Previous year">${ic('back',16)}</button><select class="in" id="rYear">${years.map(y=>`<option ${y==st.year?'selected':''}>${y}</option>`).join('')}</select><button class="icon-btn" data-step="1" title="Next year">${ic('right',16)}</button>
+        ${st.year!=thisYear?`<button class="btn sm ghost" id="rNow">This year</button>`:''}`;
+      $('#rYear').onchange=e=>{st.year=+e.target.value;go()};
+      $$('[data-step]',p).forEach(b=>b.onclick=()=>{st.year=+st.year+(+b.dataset.step);go()});
+      const n=$('#rNow');if(n)n.onclick=()=>{st.year=thisYear;go()};
+    }else{
+      const q=[['Last 7 days',6],['Last 30 days',29],['Last 90 days',89]];
+      p.innerHTML=`<input class="in" type="date" id="rFrom" value="${st.from}"><span class="muted">to</span><input class="in" type="date" id="rTo" value="${st.to}">
+        ${q.map(x=>`<button class="btn sm ghost" data-last="${x[1]}">${x[0]}</button>`).join('')}`;
+      $('#rFrom').onchange=e=>{if(e.target.value){st.from=e.target.value;go()}};
+      $('#rTo').onchange=e=>{if(e.target.value){st.to=e.target.value;go()}};
+      $$('[data-last]',p).forEach(b=>b.onclick=()=>{st.to=today();st.from=addDays(st.to,-b.dataset.last);go()});
+    }
+  };
+  const go=async()=>{
+    try{localStorage.setItem(RS_KEY,JSON.stringify(st))}catch(e){}
+    drawPick();
+    const [f,t]=range();
+    $('#rRange').innerHTML=`${ic('cal',14)} ${fmtDate(f)} – ${fmtDate(t)}`;
+    try{data=await api('GET',`/api/reports?from=${f}&to=${t}`);renderReport(data)}catch(e){fail(e)}
+  };
+  $$('#rMode button').forEach(b=>b.onclick=()=>{st.mode=b.dataset.m;go()});
+  $('#csvBtn').onclick=()=>{
+    if(!data||!data.invoices.length)return toast('No invoices in this period to export.','err');
+    const [f,t]=range();
+    const name=st.mode==='month'?`Report ${st.month}.csv`:st.mode==='year'?`Report ${st.year}.csv`:`Report ${f} to ${t}.csv`;
+    const cell=v=>{v=String(v??'');return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v};
+    const head=['Invoice','Customer','Issue date','Due date','Status','Subtotal','Discount','Tax','Total','Paid','Balance'];
+    const lines=[head].concat(data.invoices.map(i=>[i.number,i.customer_name,i.issue_date,i.due_date,LABEL[i.display_status],
+      fromCents(i.subtotal),fromCents(i.discount_total),fromCents(i.tax_total),fromCents(i.total),fromCents(i.paid_total),fromCents(i.balance)]));
+    saveAs(name,'text/csv','.csv','CSV spreadsheet',async()=>new Blob(['﻿'+lines.map(r=>r.map(cell).join(',')).join('\r\n')],{type:'text/csv'})).catch(fail);
+  };
+  go();
+}
+
+function deltaHtml(cur,prev){
+  if(!prev&&!cur)return `<div class="delta flat">No change vs previous period</div>`;
+  if(!prev)return `<div class="delta up">New vs previous period</div>`;
+  const pct=Math.round((cur-prev)/prev*100);
+  if(pct===0)return `<div class="delta flat">Same as previous period</div>`;
+  return `<div class="delta ${pct>0?'up':'down'}">${pct>0?'▲':'▼'} ${Math.abs(pct)}% vs previous period</div>`;
+}
+function renderReport(d){
+  const t=d.totals;
+  const kpi=(icon,bg,col,k,v,extra)=>`<div class="card stat"><div class="k"><i style="background:${bg};color:${col}">${ic(icon,16)}</i>${k}</div><div class="v">${v}</div>${extra}</div>`;
+  const rate=t.invoiced?Math.round((t.invoiced-t.outstanding)/t.invoiced*100):0;
+  // trend chart
+  const max=niceMax(Math.max(0,...d.series.map(s=>Math.max(s.invoiced,s.received))));
+  const step=Math.ceil(d.series.length/12);
+  const grid=[0,.25,.5,.75,1].map(f=>`<div style="top:${(1-f)*100}%"><span>${compact(max*f)}</span></div>`).join('');
+  const cols=d.series.map((s,i)=>`<div class="rcol" title="${esc(s.title)}&#10;Invoiced: ${money(s.invoiced)}&#10;Received: ${money(s.received)}"><div class="cb">
+    <span class="a" style="height:${s.invoiced/max*100}%"></span><span class="b" style="height:${s.received/max*100}%"></span></div><small>${i%step===0?esc(s.label):''}</small></div>`).join('');
+  // status donut
+  const stTotal=d.status.reduce((a,s)=>a+s.amount,0);
+  const R=54,C=2*Math.PI*R;let off=0;
+  const segs=d.status.map(s=>{const len=stTotal?s.amount/stTotal*C:0;const el=`<circle r="${R}" cx="70" cy="70" fill="none" stroke="${STATUS_COLOR[s.status]||'#94a3b8'}" stroke-width="18" stroke-dasharray="${len} ${C-len}" stroke-dashoffset="${-off}"/>`;off+=len;return el}).join('');
+  const donut=stTotal?`<div class="donut"><svg width="140" height="140" viewBox="0 0 140 140" style="transform:rotate(-90deg);flex-shrink:0"><circle r="${R}" cx="70" cy="70" fill="none" stroke="var(--line-2)" stroke-width="18"/>${segs}</svg>
+      <div class="lg">${d.status.map(s=>`<div><i style="background:${STATUS_COLOR[s.status]}"></i>${STATUS_NAME[s.status]||s.status} <span class="muted">(${s.count})</span><b>${money(s.amount)}</b></div>`).join('')}
+      <div style="border-top:1px solid var(--line-2);padding-top:9px">Collected <b>${rate}%</b></div></div></div>`:'<div class="muted" style="padding:20px 0">No invoices in this period.</div>';
+  const hbars=(list,val,label,sub,empty)=>{const m=Math.max(1,...list.map(val));return list.length?list.map(x=>`<div class="hbar"><div class="t"><span>${esc(label(x))}</span><b>${money(val(x))}</b></div><div class="s">${sub(x)}</div><div class="track"><i style="width:${val(x)/m*100}%"></i></div></div>`).join(''):`<div class="muted" style="padding:20px 0">${empty}</div>`};
+  $('#rBody').innerHTML=`
+    <div class="stats">
+      ${kpi('file','var(--blue-soft)','var(--blue)','Invoiced',money(t.invoiced),deltaHtml(t.invoiced,t.prev_invoiced)+`<div class="d">${t.count} invoice${t.count===1?'':'s'} · avg ${money(t.avg)}</div>`)}
+      ${kpi('trend','var(--green-soft)','var(--green)','Received',money(t.received),deltaHtml(t.received,t.prev_received)+`<div class="d">Payments dated in this period</div>`)}
+      ${kpi('wallet','var(--amber-soft)','var(--amber)','Still unpaid',money(t.outstanding),`<div class="d" style="margin-top:4px">From invoices issued in this period</div>`)}
+      ${kpi('chart','var(--accent-soft)','var(--accent)','Tax collected',money(t.tax),`<div class="d" style="margin-top:4px">${esc(S.tax_label||'Tax')} · discounts given ${money(t.discount)}</div>`)}
+    </div>
+    <div class="card" style="margin-top:16px"><div class="card-h"><h3>Invoiced vs received <span class="muted" style="font-weight:500;font-size:13px">· by ${d.range.granularity}</span></h3>
+      <div class="legend"><span><i style="background:color-mix(in srgb,var(--accent) 24%,#fff)"></i>Invoiced</span><span><i style="background:var(--accent)"></i>Received</span></div></div>
+      <div class="card-b"><div class="rchart"><div class="rgrid">${grid}</div><div class="rcols">${cols}</div></div></div></div>
+    <div class="grid-eq">
+      <div class="card"><div class="card-h"><h3>Invoice status</h3></div><div class="card-b">${donut}</div></div>
+      <div class="card"><div class="card-h"><h3>Top customers</h3></div><div class="card-b" style="padding-top:8px">
+        ${hbars(d.customers,x=>x.invoiced,x=>x.name,x=>`${x.count} invoice${x.count===1?'':'s'}${x.balance?` · <span style="color:var(--amber)">${money(x.balance)} unpaid</span>`:''}`,'No customers billed in this period.')}</div></div>
+      <div class="card"><div class="card-h"><h3>Top items</h3></div><div class="card-b" style="padding-top:8px">
+        ${hbars(d.items,x=>x.amount,x=>x.description,x=>`Qty ${+(+x.qty).toFixed(2)} · on ${x.invoices} invoice${x.invoices===1?'':'s'}`,'No items sold in this period.')}</div></div>
+      <div class="card"><div class="card-h"><h3>Payments by method</h3></div><div class="card-b" style="padding-top:8px">
+        ${hbars(d.methods,x=>x.amount,x=>x.method,x=>`${x.count} payment${x.count===1?'':'s'}`,'No payments received in this period.')}</div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><div class="card-h" style="padding-bottom:14px"><h3>Invoices in this period</h3><span class="muted" style="font-size:13px">Drafts and void invoices are not counted</span></div>
+      ${d.invoices.length?invTable(d.invoices.slice().reverse()):emptyState('chart','No invoices in this period','Pick another month or year, or choose a custom date range.')}</div>`;
+  bindRows();
+}
+
+/* ------------------------------------------------------------------ items */
+function productModal(p){
+  p=p||{};
+  modal({title:p.id?'Edit item':'New item',ok:p.id?'Save changes':'Add item',body:`
+    ${field('Name','name',p.name,{req:1,ph:'e.g. Website design'})}
+    ${field('Description','description',p.description,{type:'textarea',ph:'Shown under the item name on invoices (optional)'})}
+    <div class="row c2">${field('Price ('+S.currency_symbol+')','price',fromCents(p.price||0),{attrs:'inputmode="decimal"'})}${field('Unit','unit',p.unit,{ph:'e.g. hour, pcs, month'})}</div>
+    ${S.einvoice_enabled==='1'?field('e-Invoice classification code','class_code',p.class_code||'',{ph:S.default_class_code||'022',hint:'LHDN classification (3 digits). Leave empty to use '+esc(S.default_class_code||'022')+'.'})
+      :`<input type="hidden" name="class_code" value="${esc(p.class_code||'')}">`}`,
+    onOk:async el=>{const f=formData(el);f.price=toCents(f.price);await api(p.id?'PUT':'POST',p.id?'/api/products/'+p.id:'/api/products',f);toast(p.id?'Item saved':'Item added');route()}});
+}
+async function pgItems(){
+  const list=await api('GET','/api/products');
+  page('Items',`<button class="btn primary" id="addP">${ic('plus',16)} New item</button>`,`<div class="card">${!list.length?emptyState('box','No saved items yet','Save the products and services you sell often, then pick them while creating an invoice.',`<button class="btn primary" id="addP2">${ic('plus',16)} Add your first item</button>`):
+   `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Item</th><th>Unit</th><th class="r">Price</th><th class="r" style="width:110px"></th></tr></thead><tbody>
+   ${list.map(p=>`<tr><td><div class="strong">${esc(p.name)}</div><div class="muted" style="font-size:12.5px;white-space:pre-line">${esc(p.description)}</div></td><td class="muted">${esc(p.unit||'—')}</td><td class="r strong">${money(p.price)}</td>
+   <td class="r"><button class="icon-btn" data-edit="${p.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${p.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`}</div>`);
+  [$('#addP'),$('#addP2')].forEach(b=>b&&(b.onclick=()=>productModal()));
+  $$('[data-edit]').forEach(b=>b.onclick=()=>productModal(list.find(p=>p.id==b.dataset.edit)));
+  $$('[data-del]').forEach(b=>b.onclick=async()=>{if(!await confirmBox('Delete item?','Existing invoices are not affected.'))return;
+    try{await api('DELETE','/api/products/'+b.dataset.del);toast('Item deleted');route()}catch(e){fail(e)}});
+}
+
+/* ------------------------------------------------------------------ settings */
+const CURRENCIES=[['MYR','RM','Malaysian Ringgit'],['SGD','S$','Singapore Dollar'],['USD','$','US Dollar'],['EUR','€','Euro'],['GBP','£','British Pound'],['CNY','¥','Chinese Yuan'],
+ ['HKD','HK$','Hong Kong Dollar'],['TWD','NT$','New Taiwan Dollar'],['AUD','A$','Australian Dollar'],['IDR','Rp','Indonesian Rupiah'],['THB','฿','Thai Baht'],['PHP','₱','Philippine Peso'],['JPY','¥','Japanese Yen'],['INR','₹','Indian Rupee']];
+const ACCENTS=['#035e57','#5b5bd6','#2563eb','#0891b2','#059669','#65a30d','#d97706','#e11d48','#db2777','#7c3aed','#0f172a'];
+function readLogo(file){
+  return new Promise((res,rej)=>{
+    if(!file)return res('');if(!file.type.startsWith('image/'))return rej(new Error('Please choose an image file.'));
+    const fr=new FileReader();fr.onload=()=>{const img=new Image();img.onload=()=>{const m=600,k=Math.min(1,m/Math.max(img.width,img.height));
+      const c=document.createElement('canvas');c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);c.getContext('2d').drawImage(img,0,0,c.width,c.height);res(c.toDataURL('image/png'))};
+      img.onerror=()=>rej(new Error('That image could not be read.'));img.src=fr.result};fr.readAsDataURL(file);
+  });
+}
+function currencySelect(cur){return `<select class="in" name="currency">${CURRENCIES.map(c=>`<option value="${c[0]}" data-sym="${esc(c[1])}" ${c[0]===cur?'selected':''}>${c[0]} — ${c[2]}</option>`).join('')}${CURRENCIES.some(c=>c[0]===cur)?'':`<option value="${esc(cur)}" selected>${esc(cur)}</option>`}</select>`}
+async function pgSettings(){
+  S=await api('GET','/api/settings');let logo=S.logo;
+  const ei=S.einvoice_enabled==='1';
+  const sw=(name,on,title,desc)=>`<div class="opt"><div><b>${title}</b><span>${desc}</span></div><label class="switch"><input type="checkbox" name="${name}" ${on?'checked':''}><span></span></label></div>`;
+  page('Settings','',`<div class="set-grid"><nav class="set-nav"><a href="javascript:void 0" data-to="biz">Business profile</a><a href="javascript:void 0" data-to="inv">Invoices &amp; numbering</a><a href="javascript:void 0" data-to="mail">E-mail sending</a><a href="javascript:void 0" data-to="lang">Language</a><a href="javascript:void 0" data-to="look">Appearance</a><a href="javascript:void 0" data-to="sec">Security</a><a href="javascript:void 0" data-to="data">Data &amp; export</a><a href="javascript:void 0" data-to="about">Updates &amp; help</a></nav>
+  <div id="setForm">
+   <div class="card set-sec" id="biz"><div class="card-h"><div><h3>Business profile</h3><div class="desc">Shown at the top of every invoice, receipt and delivery order.</div></div></div><div class="card-b">
+     <div class="f"><label>Logo</label><div class="logo-drop"><div class="prev" id="logoPrev">${logo?`<img src="${esc(logo)}">`:ic('image',22)}</div>
+       <div style="display:flex;gap:8px"><label class="btn sm" style="cursor:pointer">${ic('image',14)} Upload<input type="file" accept="image/*" id="logoIn" hidden></label><button class="btn sm ghost" id="logoRm" ${logo?'':'hidden'}>Remove</button></div></div></div>
+     <div class="row c2">${field('Business name','company_name',S.company_name,{req:1})}${field('Registration no.','company_reg',S.company_reg,{ph:'e.g. SSM number'})}
+     ${field('Email','company_email',S.company_email,{type:'email'})}${field('Phone','company_phone',S.company_phone)}
+     ${field('Website','company_website',S.company_website)}${field(ei?'TIN (Tax Identification No.)':'Tax ID','company_tax_id',S.company_tax_id,{ph:ei?'e.g. C1234567890':'e.g. SST / GST number'})}</div>
+     ${field('Address','company_address',S.company_address,{type:'textarea'})}
+     ${sw('einvoice_enabled',ei,'LHDN e-Invoice details','Turn on if you need to issue e-Invoices in Malaysia. Adds the extra fields MyInvois asks for.')}
+     <div class="adv-box" id="eiBox" ${ei?'':'hidden'}><div class="adv-t">${ic('shield',14)} e-Invoice details <span class="muted" style="font-weight:400">— Eazy Invoice collects these; it does not submit to MyInvois</span></div>
+       <div class="row c2">${field('SST registration no.','company_sst_no',S.company_sst_no,{ph:'If registered'})}${field('MSIC code','company_msic',S.company_msic,{ph:'5 digits, e.g. 47190'})}
+       ${field('Business activity description','company_activity',S.company_activity,{ph:'e.g. Retail sale of general goods'})}${field('Default classification code','default_class_code',S.default_class_code,{ph:'022',hint:'Used for items without their own code. 022 = Others.'})}</div></div>
+   </div></div>
+   <div class="card set-sec" id="inv"><div class="card-h"><div><h3>Invoices &amp; numbering</h3><div class="desc">Used when you create a new invoice. You can change them on each invoice.</div></div></div><div class="card-b">
+     <div class="row c3"><div class="f"><label>Currency</label>${currencySelect(S.currency)}</div>${field('Currency symbol','currency_symbol',S.currency_symbol)}${field('Payment due (days)','default_due_days',S.default_due_days,{type:'number',attrs:'min="0"'})}
+     ${field('Tax name','tax_label',S.tax_label,{ph:'SST, GST, VAT…'})}${field('Default tax rate (%)','default_tax_rate',S.default_tax_rate,{type:'number',attrs:'step="0.01" min="0"'})}<div></div></div>
+     ${field('Payment details','payment_info',S.payment_info,{type:'textarea',ph:'Bank name, account name and number, DuitNow / PayNow…',hint:'Filled in on every new invoice. You can still change it on each invoice.'})}
+     <div class="row c2">${field('Default notes','default_notes',S.default_notes,{type:'textarea'})}${field('Default terms','default_terms',S.default_terms,{type:'textarea'})}</div>
+     <div class="adv-t" style="margin-top:4px">Numbering</div>
+     <div class="row c3">${field('Invoice prefix','invoice_prefix',S.invoice_prefix,{hint:'INV- → INV-0001'})}${field('Next invoice no.','next_number',S.next_number,{type:'number',attrs:'min="1"'})}${field('Digits','number_padding',S.number_padding,{type:'number',attrs:'min="1" max="10"'})}
+     ${field('Receipt prefix','receipt_prefix',S.receipt_prefix)}${field('Next receipt no.','next_receipt',S.next_receipt,{type:'number',attrs:'min="1"'})}<div></div>
+     ${field('Delivery order prefix','do_prefix',S.do_prefix)}${field('Next delivery order no.','next_do',S.next_do,{type:'number',attrs:'min="1"'})}<div></div></div>
+   </div></div>
+   <div class="card set-sec" id="mail"><div class="card-h"><div><h3>E-mail sending <span class="muted" style="font-weight:400;font-size:13px">— optional</span></h3><div class="desc">Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.</div></div>${S.smtp_host&&S.has_smtp_pass?'<span class="chip s-paid">Ready</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
+     <div style="display:flex;gap:8px;flex-wrap:wrap"><span class="muted" style="font-size:13px;align-self:center">Quick setup:</span>
+       <button type="button" class="btn sm" data-smtp="smtp.gmail.com|587">Gmail</button><button type="button" class="btn sm" data-smtp="smtp.office365.com|587">Outlook / Microsoft 365</button><button type="button" class="btn sm" data-smtp="smtp.mail.yahoo.com|465">Yahoo</button></div>
+     <div class="row c2">${field('Your e-mail address','smtp_user',S.smtp_user,{type:'email',ph:'you@gmail.com'})}${field('App password','smtp_pass','',{type:'password',ph:S.has_smtp_pass?'•••••••• (saved — leave empty to keep)':'',hint:'Gmail / Outlook: create an <b>App Password</b> in your account security settings. Your normal password will not work.'})}
+     ${field('Mail server (SMTP)','smtp_host',S.smtp_host,{ph:'smtp.gmail.com'})}${field('Port','smtp_port',S.smtp_port,{type:'number',hint:'587 (most) or 465'})}
+     ${field('Sender name','smtp_from_name',S.smtp_from_name,{ph:S.company_name})}<div class="f"><label>&nbsp;</label><div style="display:flex;gap:8px"><button type="button" class="btn" id="smtpTest">${ic('send',15)} Send a test e-mail</button>${S.has_smtp_pass?'<button type="button" class="btn ghost danger" id="smtpClear">Remove password</button>':''}</div></div></div>
+   </div></div>
+   <div class="card set-sec" id="lang"><div class="card-h"><div><h3>Language · Bahasa · 语言</h3><div class="desc">The app and your documents can use different languages.</div></div></div><div class="card-b">
+     <div class="row c2"><div class="f"><label>App language</label><select class="in" name="lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select></div>
+       <div class="f"><label>Documents &amp; messages to customers</label><select class="in" name="doc_lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.doc_lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select>
+       <div class="hint">Invoices, receipts, delivery orders, WhatsApp and e-mail messages.</div></div></div>
+   </div></div>
+   <div class="card set-sec" id="look"><div class="card-h"><div><h3>Appearance</h3><div class="desc">Accent colour for the app and your documents.</div></div></div><div class="card-b">
+     <div class="swatches" id="sw">${ACCENTS.map(c=>`<button data-c="${c}" style="background:${c}" class="${c===S.accent?'on':''}" title="${c}"></button>`).join('')}
+       <label class="btn sm" style="margin-left:6px">Custom <input type="color" id="customC" value="${esc(S.accent)}" style="width:22px;height:22px;border:0;padding:0;background:none"></label></div>
+     <input type="hidden" name="accent" value="${esc(S.accent)}">
+   </div></div>
+   <div class="save-row"><button class="btn primary" id="saveSet">${ic('check',16)} Save settings</button></div>
+  </div>
+   <div></div><div>
+   <div class="card set-sec" id="sec"><div class="card-h"><div><h3>Security</h3><div class="desc">${S.has_password?'A password is required each time you open Eazy Invoice.':'No password — anyone using this computer can open Eazy Invoice.'}</div></div>${S.has_password?'<span class="chip s-paid">Protected</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
+     <div style="display:flex;gap:8px;flex-wrap:wrap">${S.has_password?`<button class="btn" id="pwChange">${ic('lock',15)} Change password</button><button class="btn danger" id="pwRemove">Remove password</button>`:`<button class="btn" id="pwSet">${ic('shield',15)} Set a password</button>`}</div>
+   </div></div>
+   <div class="card set-sec" id="data"><div class="card-h"><div><h3>Data &amp; export</h3><div class="desc">Everything is stored on this computer in one SQLite file.</div></div></div><div class="card-b">
+     <div class="f"><label>Data file</label><input class="in" readonly value="${esc(S.db_path)}" onclick="this.select()">
+       <div class="hint">Kept in this folder no matter where the app is, so you can move or replace the app safely. A copy is also saved automatically every day (last 14 days) in the <b>backups</b> folder.</div></div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="bkBtn">${ic('db',15)} Download backup</button>
+       <button class="btn" id="restoreBtn">${ic('undo',15)} Restore from backup…</button><button class="btn ghost" id="openDir">Open data folder</button></div>
+     <div class="adv-t" style="margin-top:6px">Export to Excel (CSV)</div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap">${[['invoices','Invoices'],['items','Invoice lines'],['payments','Payments & receipts'],['customers','Customers']].map(x=>`<button class="btn sm" data-exp="${x[0]}">${ic('sheet',14)} ${x[1]}</button>`).join('')}</div>
+   </div></div>
+   <div class="card set-sec" id="about"><div class="card-h"><div><h3>Updates &amp; help</h3><div class="desc">Eazy Invoice ${esc(S.version)} · free and open source</div></div></div><div class="card-b">
+     ${sw('update_check',S.update_check!=='0','Check for updates automatically','Looks for a new version when the app opens. Your data is backed up before every update.')}
+     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="updBtn">${ic('refresh',15)} Check for updates now</button>
+       ${S.guide_dismissed==='1'?`<button class="btn ghost" id="guideBack">${ic('help',15)} Show the Get-started checklist</button>`:''}</div>
+   </div></div></div></div>`);
+  $$('[data-to]').forEach(a=>a.onclick=()=>document.getElementById(a.dataset.to).scrollIntoView({behavior:'smooth'}));
+  const cur=$('[name=currency]');cur.onchange=()=>{$('[name=currency_symbol]').value=cur.selectedOptions[0].dataset.sym||cur.value};
+  $('#logoIn').onchange=async e=>{try{logo=await readLogo(e.target.files[0]);$('#logoPrev').innerHTML=`<img src="${logo}">`;$('#logoRm').hidden=false}catch(err){fail(err)}};
+  $('#logoRm').onclick=()=>{logo='';$('#logoPrev').innerHTML=ic('image',22);$('#logoRm').hidden=true};
+  $('[name=einvoice_enabled]').onchange=e=>{$('#eiBox').hidden=!e.target.checked};
+  const pick=c=>{$('[name=accent]').value=c;applyAccent(c);$$('#sw button').forEach(b=>b.classList.toggle('on',b.dataset.c===c))};
+  $$('#sw button').forEach(b=>b.onclick=()=>pick(b.dataset.c));
+  $('#customC').oninput=e=>pick(e.target.value);
+  $$('[data-smtp]').forEach(b=>b.onclick=()=>{const [h,p]=b.dataset.smtp.split('|');$('[name=smtp_host]').value=h;$('[name=smtp_port]').value=p;$('[name=smtp_user]').focus()});
+  const collect=()=>{const f=formData($('#setForm'));f.logo=logo;f.einvoice_enabled=f.einvoice_enabled?'1':'0';return f};
+  const saveAll=async()=>{const f=collect();if(!f.company_name.trim())throw new Error('Business name is required.');S=await api('PUT','/api/settings',f);applyAccent()};
+  $('#saveSet').onclick=async e=>{
+    const btn=e.currentTarget;btn.disabled=true;
+    const langBefore=S.lang||'en';
+    try{await saveAll();if((S.lang||'en')!==langBefore){location.reload();return}toast('Settings saved');renderShell();route()}catch(err){fail(err)}finally{btn.disabled=false}
+  };
+  $('#smtpTest').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
+    try{await saveAll();await api('POST','/api/email/test',{to:S.company_email||S.smtp_user});toast('Test e-mail sent to '+(S.company_email||S.smtp_user));renderShell();route()}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
+  const sc=$('#smtpClear');if(sc)sc.onclick=async()=>{try{S=await api('PUT','/api/settings',{clear_smtp_pass:true});toast('E-mail password removed');route()}catch(e){fail(e)}};
+  $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
+  $('#updBtn').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Checking…';
+    try{const u=await api('GET','/api/update/check?force=1');if(u.available)updateModal(u);else toast(`You have the latest version (${u.current})`)}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
+  const gb=$('#guideBack');if(gb)gb.onclick=async()=>{try{await api('POST','/api/guide',{dismissed:false});location.hash='#/dashboard'}catch(e){fail(e)}};
+  $$('[data-exp]').forEach(b=>b.onclick=()=>exportCsv(b.dataset.exp));
+  const pwModal=(mode)=>modal({title:mode==='set'?'Set a password':mode==='change'?'Change password':'Remove password',ok:mode==='remove'?'Remove password':'Save password',danger:mode==='remove',body:`
+     ${mode!=='set'?field('Current password','current','',{type:'password'}):'<p>You will need this password every time you open Eazy Invoice. There is no way to recover it, so keep it somewhere safe.</p>'}
+     ${mode!=='remove'?field('New password','new','',{type:'password',hint:'At least 4 characters'})+field('Confirm new password','new2','',{type:'password'}):''}`,
+     onOk:async el=>{const f=formData(el);if(mode!=='remove'&&f.new!==f.new2)throw new Error('The passwords do not match.');
+       await api('POST','/api/password',{current:f.current||'',new:mode==='remove'?'':f.new});toast(mode==='remove'?'Password removed':'Password saved');S=await api('GET','/api/settings');renderShell();route()}});
+  [['#pwSet','set'],['#pwChange','change'],['#pwRemove','remove']].forEach(([s,m])=>{const b=$(s);if(b)b.onclick=()=>pwModal(m)});
+  $('#restoreBtn').onclick=()=>restoreBackup(true);
+  $('#bkBtn').onclick=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');
+    saveAs(`eazy-invoice-backup-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.db`,'application/octet-stream','.db','Eazy Invoice backup',
+      async()=>{const r=await fetch('/api/backup');if(!r.ok)throw new Error('Could not create the backup.');return r.blob()}).catch(fail)};
+  $('#openDir').onclick=()=>api('POST','/api/open-data-folder').catch(fail);
+}
+// CSV export: ask where to save first (Windows "Save as"), then download.
+function exportCsv(kind){
+  const name=`eazy-invoice-${kind}-${today().replace(/-/g,'')}.csv`;
+  return saveAs(name,'text/csv','.csv','CSV (opens in Excel)',async()=>{const r=await fetch('/api/export/'+kind);if(!r.ok)throw new Error('Export failed.');return r.blob()}).catch(fail);
+}
+
+/* ------------------------------------------------------------------ updates */
+let updInfo=null;
+async function autoUpdateCheck(){
+  if(updInfo!==null)return showUpdBadge();
+  updInfo=false;
+  try{const u=await api('GET','/api/update/check?auto=1');if(u.available){updInfo=u;showUpdBadge()}}catch(e){}
+}
+function showUpdBadge(){
+  if(!updInfo||!$('.side-foot')||$('#updCard'))return;
+  const el=document.createElement('button');el.id='updCard';el.className='upd-card';
+  el.innerHTML=`${ic('refresh',16)}<div><b>Update available</b><span>Version ${esc(updInfo.latest)} — click to install</span></div>`;
+  el.onclick=()=>updateModal(updInfo);
+  $('.side-foot').prepend(el);
+}
+function updateModal(u){
+  modal({title:`Eazy Invoice ${u.latest} is available`,ok:u.can_install?`${ic('refresh',15)} Update now`:`${ic('download',15)} Download`,cancel:'Later',body:`
+    <p style="margin-top:0">You have version ${esc(u.current)}. ${u.can_install?'The update downloads, installs and restarts the app by itself — about a minute. Your data is backed up first and stays exactly as it is.':'Download the new version from GitHub and replace this copy. Your data stays where it is.'}</p>
+    ${u.notes?`<div class="notes-box">${esc(u.notes)}</div>`:''}`,
+    onOk:async()=>{
+      if(!u.can_install){await api('POST','/api/open-url',{url:u.releases_page});return}
+      const ov=document.createElement('div');ov.className='overlay';
+      ov.innerHTML=`<div class="modal"><div class="m-body" style="text-align:center;padding:34px 26px"><span class="spin" style="width:28px;height:28px"></span>
+        <h3 style="margin:16px 0 6px">Updating to ${esc(u.latest)}…</h3><p class="muted" id="updMsg" style="margin:0">Downloading. Please keep this window open.</p></div></div>`;
+      document.body.appendChild(ov);stoppedShown=true;
+      try{await api('POST','/api/update/install')}catch(e){ov.remove();stoppedShown=false;throw e}
+      $('#updMsg').textContent='Installed. Restarting Eazy Invoice…';
+      const t0=Date.now();
+      const poll=async()=>{
+        try{const r=await fetch('/api/ping',{cache:'no-store'});const d=await r.json();if(d.version===u.latest){location.hash='#/dashboard';return location.reload()}}catch(e){}
+        if(Date.now()-t0>120000){$('#updMsg').innerHTML='The update is installed. Please open <b>Eazy Invoice</b> again.';return}
+        setTimeout(poll,1500);
+      };
+      setTimeout(poll,2500);
+    }});
+}
+
+/* ------------------------------------------------------------------ restore */
+function restoreBackup(hasData){
+  const inp=document.createElement('input');inp.type='file';inp.accept='.db,.sqlite,application/octet-stream';
+  inp.onchange=async()=>{
+    const file=inp.files[0];if(!file)return;
+    const msg=hasData?`All current data will be replaced with <b>${esc(file.name)}</b>. Your current data is first saved as a safety copy in the backups folder.`
+                     :`Load your data from <b>${esc(file.name)}</b>?`;
+    if(!await confirmBox('Restore from backup?',msg,'Restore',hasData))return;
+    const t=toast('Restoring…');
+    try{
+      const r=await fetch('/api/restore',{method:'POST',headers:{'X-Eazy':'1','Content-Type':'application/octet-stream'},body:file});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok)throw new Error(d.error||'Could not restore that file.');
+      t.remove();toast(`Restored ${d.company_name||'your data'}`);
+      setTimeout(()=>{location.hash='#/dashboard';location.reload()},900);
+    }catch(e){t.remove();fail(e)}
+  };
+  inp.click();
+}
+
+/* ------------------------------------------------------------------ lock screen */
+function renderLock(st){
+  $('#root').innerHTML=`<div class="ob"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>Welcome back</h2><p>${esc((st&&st.company_name)||S.company_name||'Eazy Invoice')} is locked.</p>
+    <form id="lf" style="display:flex;flex-direction:column;gap:12px"><input class="in" type="password" id="pw" placeholder="Password" autofocus style="height:46px;text-align:center;font-size:15px">
+    <button class="btn primary" style="height:46px">${ic('lock',16)} Unlock</button></form></div></div>`;
+  setTimeout(()=>$('#pw').focus(),50);
+  $('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#lf button');b.disabled=true;
+    try{await api('POST','/api/login',{password:$('#pw').value});boot()}catch(err){toast(err.message,'err');$('#pw').select()}finally{b.disabled=false}};
+}
+
+/* ------------------------------------------------------------------ onboarding */
+// Only the business name is needed to start. Everything else has sensible defaults and is asked for later,
+// at the moment it matters (the "Get started" checklist on the dashboard).
+function renderOnboarding(){
+  const o={company_name:'',logo:'',currency:'MYR',currency_symbol:'RM',lang:LANG};
+  let step=0;
+  const preview=()=>`<div class="ob-prev"><div class="pv-top"><div>${o.logo?`<img src="${o.logo}" alt="">`:''}<b>${esc(o.company_name)||'<span class="muted">Your business name</span>'}</b><small>Address · phone · e-mail</small></div>
+      <div class="pv-title">INVOICE<small># INV-0001</small></div></div>
+      <div class="pv-lines"><i style="width:70%"></i><i style="width:52%"></i><i style="width:60%"></i></div>
+      <div class="pv-total"><span>Total</span><b>${esc(o.currency_symbol)} 1,250.00</b></div></div>`;
+  const draw=()=>{
+    const body=step===0?`
+        <div class="lang-pick" data-raw>${LANGS.map(l=>`<button type="button" data-lang="${l[0]}" class="${l[0]===o.lang?'on':''}">${l[1]}</button>`).join('')}</div>
+        <h2>Let's make your first invoice</h2>
+        <p class="lead">Start with your business name. That's all — you can add the rest later, when you need it.</p>
+        ${field('Business name','company_name',o.company_name,{req:1,ph:'e.g. Maju Trading',attrs:'autocomplete="organization" id="obName"'})}
+        <div class="row c2" style="align-items:start">
+          <div class="f"><label>Logo <span class="muted" style="font-weight:400">(optional)</span></label><div class="logo-drop"><div class="prev" id="obPrev">${o.logo?`<img src="${o.logo}">`:ic('image',22)}</div>
+            <label class="btn sm" style="cursor:pointer">${ic('image',14)} ${o.logo?'Change':'Upload'}<input type="file" accept="image/*" id="obLogo" hidden></label></div></div>
+          <div class="f"><label>Currency</label>${currencySelect(o.currency)}</div>
+        </div>
+        ${preview()}
+        <button type="button" class="linkish" id="obRestore">${ic('undo',14)} Moving from another computer? Restore a backup instead</button>`
+      :`<div class="done-ill">${ic('check',40)}</div><h2>You're ready${o.company_name?', '+esc(o.company_name):''}!</h2>
+        <p class="lead">Your first invoice takes about a minute. A short checklist on the dashboard shows what's next — nothing is required up front.</p>
+        <div class="feat">
+          <div><i>${ic('file',18)}</i><b>Create</b><span>Pick a customer, add what you sold.</span></div>
+          <div><i>${ic('send',18)}</i><b>Send</b><span>By WhatsApp, e-mail or as a PDF.</span></div>
+          <div><i>${ic('wallet',18)}</i><b>Get paid</b><span>Record payments, send receipts.</span></div>
+          <div><i>${ic('shield',18)}</i><b>Private</b><span>Everything stays on this computer.</span></div>
+        </div>`;
+    $('#root').innerHTML=`<div class="ob"><div class="ob-card">
+      <div class="ob-side"><div class="logo" style="padding:0"><div class="logo-mark">${LOGO}</div><div><b style="font-size:17px">Eazy Invoice</b><small style="color:rgba(255,255,255,.75)">Simple invoicing</small></div></div>
+        <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
+        <div class="note"><div class="my-badge">🇲🇾 Made for Malaysia</div>RM, SST, LHDN e-Invoice details, DuitNow and WhatsApp built in. No account, no cloud — your data stays on this computer.</div></div>
+      <div class="ob-main"><div class="ob-body" id="obBody">${body}</div>
+        <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:'<span></span>'}
+          <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
+    </div></div>`;
+    const rb=$('#obRestore');if(rb)rb.onclick=()=>restoreBackup(false);
+    $$('[data-lang]').forEach(b=>b.onclick=()=>{const v=$('#obName');if(v)o.company_name=v.value;o.lang=b.dataset.lang;setLang(o.lang);draw()});
+    const nm=$('#obName');if(nm){setTimeout(()=>nm.focus(),40);nm.oninput=()=>{o.company_name=nm.value;$('.ob-prev').outerHTML=preview()};
+      nm.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#obNext').click()}}}
+    const lg=$('#obLogo');if(lg)lg.onchange=async e=>{try{o.logo=await readLogo(e.target.files[0]);draw()}catch(err){fail(err)}};
+    const cur=$('[name=currency]');if(cur)cur.onchange=()=>{o.currency=cur.value;o.currency_symbol=cur.selectedOptions[0].dataset.sym||cur.value;$('.ob-prev').outerHTML=preview()};
+    const dash=$('#obDash');if(dash)dash.onclick=()=>{location.hash='#/dashboard';boot()};
+    $('#obNext').onclick=async e=>{
+      if(step===1){location.hash='#/invoices/new';return boot()}
+      o.company_name=($('#obName').value||'').trim();
+      if(!o.company_name){toast('Please enter your business name.','err');$('#obName').focus();return}
+      const b=e.currentTarget;b.disabled=true;
+      try{await api('POST','/api/onboard',{...o})}catch(err){b.disabled=false;return fail(err)}
+      step=1;draw();
+    };
+  };
+  draw();
+}
+
+/* ------------------------------------------------------------------ translations (Bahasa Melayu, 中文) */
+// Key = the English text exactly as it appears on screen. To fix or add a translation, edit these tables.
+Object.assign(TR.ms,{"Could not read the file.":"Fail tidak dapat dibaca.","Could not create the backup.":"Sandaran tidak dapat dicipta.","Download backup":"Muat turun sandaran"});
+Object.assign(TR.ms,{
+"Dashboard": "Papan pemuka",
+"Invoices": "Invois",
+"Customers": "Pelanggan",
+"Items": "Item",
+"Reports": "Laporan",
+"Settings": "Tetapan",
+"Workspace": "Ruang kerja",
+"Quit": "Keluar",
+"Lock": "Kunci",
+"Simple invoicing": "Invois mudah",
+"🇲🇾 Made for Malaysia": "🇲🇾 Dibuat untuk Malaysia",
+"Eazy Invoice": "Eazy Invoice",
+"Good morning 👋": "Selamat pagi 👋",
+"Good afternoon 👋": "Selamat petang 👋",
+"Good evening 👋": "Selamat malam 👋",
+"New invoice": "Invois baharu",
+"View all": "Lihat semua",
+"More": "Lagi",
+"Let's make your first invoice": "Jom buat invois pertama anda",
+"Start with your business name. That's all — you can add the rest later, when you need it.": "Mulakan dengan nama perniagaan anda. Itu sahaja — butiran lain boleh ditambah kemudian, bila perlu.",
+"Business name": "Nama perniagaan",
+"e.g. Maju Trading": "cth. Maju Trading",
+"Logo": "Logo",
+"(optional)": "(pilihan)",
+"Upload": "Muat naik",
+"Change": "Tukar",
+"Currency": "Mata wang",
+"Your business name": "Nama perniagaan anda",
+"Address · phone · e-mail": "Alamat · telefon · e-mel",
+"INVOICE": "INVOIS",
+"Total": "Jumlah",
+"Moving from another computer? Restore a backup instead": "Berpindah dari komputer lain? Pulihkan sandaran",
+"Continue": "Teruskan",
+"Your business": "Perniagaan anda",
+"Start invoicing": "Mula membuat invois",
+"Made for Malaysia": "Dibuat untuk Malaysia",
+"🇲🇾 Made for Malaysia ": "🇲🇾 Dibuat untuk Malaysia ",
+"RM, SST, LHDN e-Invoice details, DuitNow and WhatsApp built in. No account, no cloud — your data stays on this computer.": "RM, SST, butiran e-Invois LHDN, DuitNow dan WhatsApp sedia ada. Tiada akaun, tiada awan — data anda kekal dalam komputer ini.",
+"Your first invoice takes about a minute. A short checklist on the dashboard shows what's next — nothing is required up front.": "Invois pertama anda hanya mengambil kira-kira seminit. Senarai semak ringkas di papan pemuka menunjukkan langkah seterusnya — tiada yang wajib sekarang.",
+"Create": "Cipta",
+"Pick a customer, add what you sold.": "Pilih pelanggan, tambah apa yang dijual.",
+"Send": "Hantar",
+"By WhatsApp, e-mail or as a PDF.": "Melalui WhatsApp, e-mel atau PDF.",
+"Get paid": "Terima bayaran",
+"Record payments, send receipts.": "Rekod bayaran, hantar resit.",
+"Private": "Peribadi",
+"Everything stays on this computer.": "Semuanya kekal dalam komputer ini.",
+"Go to dashboard": "Ke papan pemuka",
+"Create my first invoice": "Cipta invois pertama saya",
+"Please enter your business name.": "Sila masukkan nama perniagaan anda.",
+"You're ready!": "Anda sudah sedia!",
+"Get started with Eazy Invoice": "Mula dengan Eazy Invoice",
+"Six small steps. Do them in any order.": "Enam langkah kecil. Buat ikut mana-mana urutan.",
+"Hide this checklist": "Sembunyikan senarai semak",
+"Done": "Selesai",
+"Add your business details": "Tambah butiran perniagaan",
+"Address and phone number appear at the top of every invoice.": "Alamat dan nombor telefon dipaparkan di atas setiap invois.",
+"Add details": "Tambah butiran",
+"Tell customers how to pay you": "Beritahu pelanggan cara membayar",
+"Your bank account or DuitNow ID, printed on each invoice.": "Akaun bank atau ID DuitNow anda, dicetak pada setiap invois.",
+"Add payment details": "Tambah butiran pembayaran",
+"Add your first customer": "Tambah pelanggan pertama",
+"Save their details once; they fill in automatically after that.": "Simpan butiran sekali sahaja; selepas itu ia diisi secara automatik.",
+"Add customer": "Tambah pelanggan",
+"Create your first invoice": "Cipta invois pertama",
+"Pick the customer, add what you sold. About a minute.": "Pilih pelanggan, tambah apa yang dijual. Kira-kira seminit.",
+"Send it by WhatsApp or e-mail": "Hantar melalui WhatsApp atau e-mel",
+"Open the invoice and press Send. The PDF is ready in one click.": "Buka invois dan tekan Hantar. PDF sedia dengan satu klik.",
+"Send invoice": "Hantar invois",
+"Record a payment": "Rekod bayaran",
+"Mark it paid when the money comes in. A receipt is created for you.": "Tandakan sebagai dibayar bila wang diterima. Resit dicipta untuk anda.",
+"Record payment": "Rekod bayaran",
+"Hide the checklist?": "Sembunyikan senarai semak?",
+"You can bring it back any time in Settings → Help.": "Anda boleh paparkannya semula bila-bila masa di Tetapan → Bantuan.",
+"Hide": "Sembunyikan",
+"Your business details": "Butiran perniagaan anda",
+"These appear at the top of every invoice, receipt and delivery order.": "Ini dipaparkan di atas setiap invois, resit dan nota penghantaran.",
+"Address": "Alamat",
+"Street, postcode, city": "Jalan, poskod, bandar",
+"Phone": "Telefon",
+"E-mail": "E-mel",
+"Email": "E-mel",
+"e.g. 012-345 6789": "cth. 012-345 6789",
+"you@business.com": "anda@perniagaan.com",
+"Registration no.": "No. pendaftaran",
+"SSM no. (optional)": "No. SSM (pilihan)",
+"Website": "Laman web",
+"Optional": "Pilihan",
+"Save": "Simpan",
+"Cancel": "Batal",
+"Add at least your address and phone number.": "Tambah sekurang-kurangnya alamat dan nombor telefon.",
+"Business details saved": "Butiran perniagaan disimpan",
+"How customers pay you": "Cara pelanggan membayar anda",
+"Printed on every new invoice and added to WhatsApp / e-mail messages.": "Dicetak pada setiap invois baharu dan ditambah ke mesej WhatsApp / e-mel.",
+"Payment details": "Butiran pembayaran",
+"Tip: bank name, account name and number is enough. You can still change it on each invoice.": "Tip: nama bank, nama akaun dan nombor sudah memadai. Anda masih boleh mengubahnya pada setiap invois.",
+"Enter your bank or payment details.": "Masukkan butiran bank atau pembayaran anda.",
+"Payment details saved": "Butiran pembayaran disimpan",
+"Your numbers will show up here": "Angka anda akan dipaparkan di sini",
+"Once you create invoices you will see what is outstanding, overdue and paid — all in one place.": "Selepas anda mencipta invois, anda boleh melihat yang belum dibayar, lewat dan sudah dibayar — semuanya di satu tempat.",
+"Outstanding": "Belum dibayar",
+"Overdue": "Lewat",
+"Received this month": "Diterima bulan ini",
+"Invoiced this year": "Diinvois tahun ini",
+"Last 6 months": "6 bulan lepas",
+"Invoiced": "Diinvois",
+"Received": "Diterima",
+"Needs attention": "Perlu perhatian",
+"All caught up": "Semua beres",
+"No overdue invoices right now.": "Tiada invois lewat buat masa ini.",
+"Recent invoices": "Invois terkini",
+"No invoices yet": "Belum ada invois",
+"Your latest invoices will show up here.": "Invois terkini anda akan dipaparkan di sini.",
+"Draft": "Draf",
+"Sent": "Dihantar",
+"Partially paid": "Dibayar sebahagian",
+"Paid": "Dibayar",
+"Void": "Batal",
+"Invoice": "Invois",
+"Customer": "Pelanggan",
+"Issued": "Dikeluarkan",
+"Due": "Tarikh akhir",
+"Amount": "Amaun",
+"Balance": "Baki",
+"Status": "Status",
+"All": "Semua",
+"Unpaid": "Belum dibayar",
+"Export": "Eksport",
+"Export all invoices to Excel (CSV)": "Eksport semua invois ke Excel (CSV)",
+"Search number or customer…": "Cari nombor atau pelanggan…",
+"Nothing found": "Tiada hasil",
+"Try another filter or search term.": "Cuba penapis atau kata carian lain.",
+"Create your first invoice — it only takes a minute.": "Cipta invois pertama anda — hanya seminit.",
+"Select a customer…": "Pilih pelanggan…",
+"No customers yet — add one": "Belum ada pelanggan — tambah satu",
+"＋ Add a new customer…": "＋ Tambah pelanggan baharu…",
+"New": "Baharu",
+"New customer": "Pelanggan baharu",
+"Invoice number": "Nombor invois",
+"Issue date": "Tarikh invois",
+"Due date": "Tarikh akhir",
+"Payment due in": "Bayaran dalam tempoh",
+"Choose…": "Pilih…",
+"On receipt": "Semasa terima",
+"7 days": "7 hari",
+"14 days": "14 hari",
+"30 days": "30 hari",
+"60 days": "60 hari",
+"Tip: start typing to pick a saved item": "Tip: mula menaip untuk memilih item tersimpan",
+"Description": "Perihal",
+"Qty": "Kuantiti",
+"Price": "Harga",
+"Item or service": "Item atau perkhidmatan",
+"Details (optional)": "Butiran (pilihan)",
+"Remove": "Buang",
+"Add line": "Tambah baris",
+"Bank name, account name & number, DuitNow / PayNow…": "Nama bank, nama & nombor akaun, DuitNow / PayNow…",
+"Bank name, account name and number, DuitNow / PayNow…": "Nama bank, nama dan nombor akaun, DuitNow / PayNow…",
+"Terms & conditions": "Terma & syarat",
+"Payment terms, late fees, etc.": "Terma bayaran, caj lewat, dsb.",
+"Notes": "Catatan",
+"Shown on the invoice, e.g. a thank-you note": "Dipaparkan pada invois, cth. ucapan terima kasih",
+"Save as default": "Simpan sebagai lalai",
+"Saved as default for new invoices": "Disimpan sebagai lalai untuk invois baharu",
+"Subtotal": "Jumlah kecil",
+"Discount": "Diskaun",
+"Tax name": "Nama cukai",
+"Tax rate": "Kadar cukai",
+"Save as draft": "Simpan sebagai draf",
+"Save & mark as sent": "Simpan & tanda sebagai dihantar",
+"Save changes": "Simpan perubahan",
+"Invoice created": "Invois dicipta",
+"Invoice saved": "Invois disimpan",
+"Please choose a customer.": "Sila pilih pelanggan.",
+"Invoice number is required.": "Nombor invois diperlukan.",
+"Every line item needs a description.": "Setiap baris perlu ada perihal.",
+"Add at least one line item.": "Tambah sekurang-kurangnya satu baris.",
+"Who is this invoice for?": "Invois ini untuk siapa?",
+"Add your customer once. Next time, just pick them from the list.": "Tambah pelanggan sekali sahaja. Lain kali, pilih sahaja dari senarai.",
+"Name": "Nama",
+"Company": "Syarikat",
+"Person or business name": "Nama individu atau perniagaan",
+"For sending by e-mail": "Untuk dihantar melalui e-mel",
+"For WhatsApp, e.g. 012-345 6789": "Untuk WhatsApp, cth. 012-345 6789",
+"Billing address": "Alamat bil",
+"Tax / Registration no.": "No. cukai / pendaftaran",
+"Private notes": "Nota peribadi",
+"Only you can see this": "Hanya anda boleh melihat ini",
+"Customer added": "Pelanggan ditambah",
+"Customer saved": "Pelanggan disimpan",
+"Customer name is required.": "Nama pelanggan diperlukan.",
+"Edit": "Sunting",
+"Print": "Cetak",
+"PDF": "PDF",
+"Send reminder": "Hantar peringatan",
+"Send balance": "Hantar baki",
+"Mark as sent": "Tanda sebagai dihantar",
+"Back to draft": "Kembali ke draf",
+"Delivery order (PDF)": "Nota penghantaran (PDF)",
+"Duplicate": "Salin",
+"Mark as void": "Tanda sebagai batal",
+"Restore invoice": "Pulihkan invois",
+"Delete invoice": "Padam invois",
+"Ready to send?": "Sedia untuk dihantar?",
+"Send it by WhatsApp or e-mail — it's marked as sent automatically.": "Hantar melalui WhatsApp atau e-mel — ia ditanda sebagai dihantar secara automatik.",
+"Balance due": "Baki perlu dibayar",
+"Fully paid — thank you!": "Dibayar sepenuhnya — terima kasih!",
+"This invoice is void": "Invois ini dibatalkan",
+"Payments & receipts": "Bayaran & resit",
+"Add": "Tambah",
+"Download receipt (PDF)": "Muat turun resit (PDF)",
+"Send receipt": "Hantar resit",
+"Remove payment": "Buang bayaran",
+"No payments yet. When the customer pays, record it here and a receipt is created.": "Belum ada bayaran. Bila pelanggan membayar, rekodkan di sini dan resit akan dicipta.",
+"LHDN e-Invoice": "e-Invois LHDN",
+"Details missing": "Butiran belum lengkap",
+"Details complete": "Butiran lengkap",
+"All the details MyInvois asks for are filled in.": "Semua butiran yang diperlukan MyInvois telah diisi.",
+"Eazy Invoice collects these details for you. It does not submit to MyInvois.": "Eazy Invoice mengumpul butiran ini untuk anda. Ia tidak menghantar ke MyInvois.",
+"Delivery order": "Nota penghantaran",
+"Date": "Tarikh",
+"Method": "Kaedah",
+"Note": "Nota",
+"Bank transfer": "Pindahan bank",
+"DuitNow / QR": "DuitNow / QR",
+"Cash": "Tunai",
+"Card": "Kad",
+"E-wallet": "E-dompet",
+"Cheque": "Cek",
+"Other": "Lain-lain",
+"Reference number, etc. (optional)": "Nombor rujukan, dsb. (pilihan)",
+"A receipt is created automatically. You can send it right after.": "Resit dicipta secara automatik. Anda boleh menghantarnya selepas itu.",
+"Save payment": "Simpan bayaran",
+"Payment recorded": "Bayaran direkodkan",
+"Payment removed": "Bayaran dibuang",
+"Not now": "Bukan sekarang",
+"Send it to your customer now? You can also find it under Payments & receipts.": "Hantar kepada pelanggan sekarang? Anda juga boleh menemuinya di bawah Bayaran & resit.",
+"Remove payment?": "Buang bayaran?",
+"The invoice balance will go back up by this amount. Its receipt number will not be reused.": "Baki invois akan bertambah semula sebanyak amaun ini. Nombor resitnya tidak akan digunakan semula.",
+"Marked as sent": "Ditanda sebagai dihantar",
+"Moved back to draft": "Dikembalikan ke draf",
+"Mark as void?": "Tanda sebagai batal?",
+"Use this when an invoice was issued by mistake. It stays in your records but no longer counts as money owed.": "Gunakan ini jika invois dikeluarkan secara silap. Ia kekal dalam rekod tetapi tidak lagi dikira sebagai hutang.",
+"Invoice voided": "Invois dibatalkan",
+"Copy created as draft": "Salinan dicipta sebagai draf",
+"Delete this invoice?": "Padam invois ini?",
+"Delete": "Padam",
+"Invoice deleted": "Invois dipadam",
+"Creating PDF…": "Mencipta PDF…",
+"The PDF could not be created. Please try again.": "PDF tidak dapat dicipta. Sila cuba lagi.",
+"Could not create the PDF.": "PDF tidak dapat dicipta.",
+"WhatsApp": "WhatsApp",
+"Save the PDF": "Simpan PDF",
+"Save PDF": "Simpan PDF",
+"Open WhatsApp with the message": "Buka WhatsApp bersama mesej",
+"Then attach the PDF in the chat (drag it in, or tap the paperclip).": "Kemudian lampirkan PDF dalam sembang (seret masuk, atau tekan ikon klip kertas).",
+"Open WhatsApp": "Buka WhatsApp",
+"WhatsApp number": "Nombor WhatsApp",
+"Empty = choose the chat in WhatsApp": "Kosong = pilih sembang dalam WhatsApp",
+"Message": "Mesej",
+"To": "Kepada",
+"customer@email.com": "pelanggan@emel.com",
+"Subject": "Subjek",
+"Send e-mail": "Hantar e-mel",
+"Sending…": "Menghantar…",
+"Opens your e-mail app — attach the saved PDF there.": "Membuka aplikasi e-mel anda — lampirkan PDF yang disimpan di sana.",
+"Send directly with the PDF attached →": "Hantar terus dengan PDF dilampirkan →",
+"Open e-mail app": "Buka aplikasi e-mel",
+"WhatsApp is opening…": "WhatsApp sedang dibuka…",
+"Your e-mail app is opening…": "Aplikasi e-mel anda sedang dibuka…",
+"E-mail sent": "E-mel dihantar",
+"Send a reminder": "Hantar peringatan",
+"Payment recorded ": "Bayaran direkodkan ",
+"Search customers…": "Cari pelanggan…",
+"Contact": "Hubungan",
+"Edit customer": "Sunting pelanggan",
+"No customers yet": "Belum ada pelanggan",
+"Add the people and businesses you bill. Their details are filled in automatically on each invoice.": "Tambah individu dan perniagaan yang anda bilkan. Butiran mereka diisi secara automatik pada setiap invois.",
+"Delete customer?": "Padam pelanggan?",
+"Customer deleted": "Pelanggan dipadam",
+"New item": "Item baharu",
+"Edit item": "Sunting item",
+"Item": "Item",
+"Unit": "Unit",
+"No saved items yet": "Belum ada item tersimpan",
+"Save the products and services you sell often, then pick them while creating an invoice.": "Simpan produk dan perkhidmatan yang kerap dijual, kemudian pilihnya semasa mencipta invois.",
+"Add your first item": "Tambah item pertama",
+"Add item": "Tambah item",
+"e.g. Website design": "cth. Reka bentuk laman web",
+"Shown under the item name on invoices (optional)": "Dipaparkan di bawah nama item pada invois (pilihan)",
+"e.g. hour, pcs, month": "cth. jam, unit, bulan",
+"Item added": "Item ditambah",
+"Item saved": "Item disimpan",
+"Delete item?": "Padam item?",
+"Existing invoices are not affected.": "Invois sedia ada tidak terjejas.",
+"Item deleted": "Item dipadam",
+"Item name is required.": "Nama item diperlukan.",
+"e-Invoice classification code": "Kod klasifikasi e-Invois",
+"LHDN e-Invoice details": "Butiran e-Invois LHDN",
+"TIN (Tax Identification No.)": "TIN (No. Pengenalan Cukai)",
+"SST registration no.": "No. pendaftaran SST",
+"ID type": "Jenis ID",
+"ID number": "Nombor ID",
+"Business reg. no. (BRN)": "No. pendaftaran perniagaan (BRN)",
+"MyKad / NRIC": "MyKad / NRIC",
+"Passport": "Pasport",
+"Army / police ID": "ID tentera / polis",
+"If registered": "Jika berdaftar",
+"e.g. C1234567890 or IG…": "cth. C1234567890 atau IG…",
+"e.g. 202401012345": "cth. 202401012345",
+"Turn on if you need to issue e-Invoices in Malaysia. Adds the extra fields MyInvois asks for.": "Hidupkan jika anda perlu mengeluarkan e-Invois di Malaysia. Menambah medan tambahan yang diperlukan MyInvois.",
+"e-Invoice details": "Butiran e-Invois",
+"— Eazy Invoice collects these; it does not submit to MyInvois": "— Eazy Invoice mengumpul butiran ini; ia tidak menghantar ke MyInvois",
+"MSIC code": "Kod MSIC",
+"5 digits, e.g. 47190": "5 digit, cth. 47190",
+"Business activity description": "Penerangan aktiviti perniagaan",
+"e.g. Retail sale of general goods": "cth. Jualan runcit barangan am",
+"Default classification code": "Kod klasifikasi lalai",
+"Used for items without their own code. 022 = Others.": "Digunakan untuk item tanpa kod sendiri. 022 = Lain-lain.",
+"e.g. C1234567890": "cth. C1234567890",
+"Business profile": "Profil perniagaan",
+"Shown at the top of every invoice, receipt and delivery order.": "Dipaparkan di atas setiap invois, resit dan nota penghantaran.",
+"Tax ID": "No. cukai",
+"e.g. SSM number": "cth. nombor SSM",
+"e.g. SST / GST number": "cth. nombor SST / GST",
+"Invoices & numbering": "Invois & penomboran",
+"Used when you create a new invoice. You can change them on each invoice.": "Digunakan semasa mencipta invois baharu. Anda boleh mengubahnya pada setiap invois.",
+"Currency symbol": "Simbol mata wang",
+"Payment due (days)": "Tempoh bayaran (hari)",
+"SST, GST, VAT…": "SST, GST, VAT…",
+"Default tax rate (%)": "Kadar cukai lalai (%)",
+"Filled in on every new invoice. You can still change it on each invoice.": "Diisi pada setiap invois baharu. Anda masih boleh mengubahnya pada setiap invois.",
+"Default notes": "Catatan lalai",
+"Default terms": "Terma lalai",
+"Numbering": "Penomboran",
+"Invoice prefix": "Awalan invois",
+"INV- → INV-0001": "INV- → INV-0001",
+"Next invoice no.": "No. invois seterusnya",
+"Digits": "Digit",
+"Receipt prefix": "Awalan resit",
+"Next receipt no.": "No. resit seterusnya",
+"Delivery order prefix": "Awalan nota penghantaran",
+"Next delivery order no.": "No. nota penghantaran seterusnya",
+"E-mail sending": "Penghantaran e-mel",
+"— optional": "— pilihan",
+"Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.": "Hantar invois dan resit terus dari Eazy Invoice, dengan PDF dilampirkan. Tanpa ini, aplikasi e-mel anda akan dibuka.",
+"Ready": "Sedia",
+"Off": "Mati",
+"Quick setup:": "Persediaan pantas:",
+"Gmail": "Gmail",
+"Outlook / Microsoft 365": "Outlook / Microsoft 365",
+"Yahoo": "Yahoo",
+"Your e-mail address": "Alamat e-mel anda",
+"you@gmail.com": "anda@gmail.com",
+"App password": "Kata laluan aplikasi",
+"Gmail / Outlook: create an": "Gmail / Outlook: cipta",
+"App Password": "App Password",
+"in your account security settings. Your normal password will not work.": "dalam tetapan keselamatan akaun anda. Kata laluan biasa tidak akan berfungsi.",
+"Mail server (SMTP)": "Pelayan mel (SMTP)",
+"Port": "Port",
+"587 (most) or 465": "587 (kebanyakan) atau 465",
+"Sender name": "Nama pengirim",
+"Send a test e-mail": "Hantar e-mel ujian",
+"Remove password": "Buang kata laluan",
+"E-mail password removed": "Kata laluan e-mel dibuang",
+"Language · Bahasa · 语言": "Language · Bahasa · 语言",
+"Language": "Bahasa",
+"The app and your documents can use different languages.": "Aplikasi dan dokumen anda boleh menggunakan bahasa yang berbeza.",
+"App language": "Bahasa aplikasi",
+"Documents & messages to customers": "Dokumen & mesej kepada pelanggan",
+"Invoices, receipts, delivery orders, WhatsApp and e-mail messages.": "Invois, resit, nota penghantaran, mesej WhatsApp dan e-mel.",
+"Appearance": "Penampilan",
+"Accent colour for the app and your documents.": "Warna utama untuk aplikasi dan dokumen anda.",
+"Custom": "Pilihan sendiri",
+"Save settings": "Simpan tetapan",
+"Settings saved": "Tetapan disimpan",
+"Security": "Keselamatan",
+"No password — anyone using this computer can open Eazy Invoice.": "Tiada kata laluan — sesiapa yang menggunakan komputer ini boleh membuka Eazy Invoice.",
+"A password is required each time you open Eazy Invoice.": "Kata laluan diperlukan setiap kali anda membuka Eazy Invoice.",
+"Protected": "Dilindungi",
+"Set a password": "Tetapkan kata laluan",
+"Change password": "Tukar kata laluan",
+"Data & export": "Data & eksport",
+"Everything is stored on this computer in one SQLite file.": "Semuanya disimpan dalam komputer ini dalam satu fail SQLite.",
+"Data file": "Fail data",
+"Kept in this folder no matter where the app is, so you can move or replace the app safely. A copy is also saved automatically every day (last 14 days) in the": "Disimpan dalam folder ini walau di mana aplikasi berada, jadi anda boleh memindahkan atau menggantikan aplikasi dengan selamat. Salinan juga disimpan secara automatik setiap hari (14 hari terakhir) dalam folder",
+"backups": "backups",
+"folder.": "",
+"Download backup": "Muat turun sandaran",
+"Restore from backup…": "Pulihkan daripada sandaran…",
+"Open data folder": "Buka folder data",
+"Export to Excel (CSV)": "Eksport ke Excel (CSV)",
+"Invoice lines": "Baris invois",
+"Updates & help": "Kemas kini & bantuan",
+"Check for updates automatically": "Semak kemas kini secara automatik",
+"Looks for a new version when the app opens. Your data is backed up before every update.": "Mencari versi baharu bila aplikasi dibuka. Data anda disandarkan sebelum setiap kemas kini.",
+"Check for updates now": "Semak kemas kini sekarang",
+"Checking…": "Menyemak…",
+"Show the Get-started checklist": "Paparkan senarai semak Mula",
+"Automatic update checks on": "Semakan kemas kini automatik dihidupkan",
+"Automatic update checks off": "Semakan kemas kini automatik dimatikan",
+"Business name is required.": "Nama perniagaan diperlukan.",
+"Current password": "Kata laluan semasa",
+"New password": "Kata laluan baharu",
+"Confirm new password": "Sahkan kata laluan baharu",
+"At least 4 characters": "Sekurang-kurangnya 4 aksara",
+"Save password": "Simpan kata laluan",
+"Password saved": "Kata laluan disimpan",
+"Password removed": "Kata laluan dibuang",
+"You will need this password every time you open Eazy Invoice. There is no way to recover it, so keep it somewhere safe.": "Anda memerlukan kata laluan ini setiap kali membuka Eazy Invoice. Ia tidak boleh dipulihkan, jadi simpan di tempat yang selamat.",
+"The passwords do not match.": "Kata laluan tidak sepadan.",
+"Current password is incorrect.": "Kata laluan semasa tidak betul.",
+"Use at least 4 characters.": "Gunakan sekurang-kurangnya 4 aksara.",
+"Restore from backup?": "Pulihkan daripada sandaran?",
+"Restore": "Pulihkan",
+"Restoring…": "Memulihkan…",
+"Could not restore that file.": "Fail itu tidak dapat dipulihkan.",
+"Export failed.": "Eksport gagal.",
+"Update available": "Kemas kini tersedia",
+"Later": "Kemudian",
+"Update now": "Kemas kini sekarang",
+"Download": "Muat turun",
+"Downloading. Please keep this window open.": "Sedang memuat turun. Sila biarkan tetingkap ini terbuka.",
+"Installed. Restarting Eazy Invoice…": "Telah dipasang. Memulakan semula Eazy Invoice…",
+"The update is installed. Please open": "Kemas kini telah dipasang. Sila buka",
+"again.": "semula.",
+"Welcome back": "Selamat kembali",
+"Password": "Kata laluan",
+"Unlock": "Buka kunci",
+"Wrong password. Please try again.": "Kata laluan salah. Sila cuba lagi.",
+"Quit Eazy Invoice?": "Keluar dari Eazy Invoice?",
+"The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.": "Aplikasi akan berhenti. Data anda sudah disimpan. Buka Eazy Invoice semula bila perlu.",
+"See you next time": "Jumpa lagi",
+"Eazy Invoice has stopped. You can close this window.": "Eazy Invoice telah berhenti. Anda boleh menutup tetingkap ini.",
+"Eazy Invoice has stopped": "Eazy Invoice telah berhenti",
+"The app is no longer running, so changes can't be saved. Open": "Aplikasi tidak lagi berjalan, jadi perubahan tidak dapat disimpan. Buka",
+"again, then reload this window.": "semula, kemudian muat semula tetingkap ini.",
+"Reload": "Muat semula",
+"Eazy Invoice is not running.": "Eazy Invoice tidak berjalan.",
+"Something went wrong.": "Ada masalah berlaku.",
+"This month": "Bulan ini",
+"This year": "Tahun ini",
+"Last 7 days": "7 hari lepas",
+"Last 30 days": "30 hari lepas",
+"Last 90 days": "90 hari lepas",
+"Monthly": "Bulanan",
+"Yearly": "Tahunan",
+"to": "hingga",
+"Previous month": "Bulan sebelumnya",
+"Next month": "Bulan seterusnya",
+"Invoiced vs received": "Diinvois vs diterima",
+"Collected": "Dikutip",
+"Invoices in this period": "Invois dalam tempoh ini",
+"Drafts and void invoices are not counted": "Draf dan invois batal tidak dikira",
+"From invoices issued in this period": "Daripada invois yang dikeluarkan dalam tempoh ini",
+"Payments dated in this period": "Bayaran bertarikh dalam tempoh ini",
+"New vs previous period": "Baharu vs tempoh sebelumnya",
+"No change vs previous period": "Tiada perubahan berbanding tempoh sebelumnya",
+"Same as previous period": "Sama seperti tempoh sebelumnya",
+"Invoice status": "Status invois",
+"Payments by method": "Bayaran mengikut kaedah",
+"Top customers": "Pelanggan utama",
+"Top items": "Item utama",
+"Still unpaid": "Masih belum dibayar",
+"Tax collected": "Cukai dikutip",
+"Export CSV": "Eksport CSV",
+"No invoices in this period.": "Tiada invois dalam tempoh ini.",
+"No invoices in this period": "Tiada invois dalam tempoh ini",
+"No invoices in this period to export.": "Tiada invois dalam tempoh ini untuk dieksport.",
+"No customers billed in this period.": "Tiada pelanggan dibilkan dalam tempoh ini.",
+"No items sold in this period.": "Tiada item dijual dalam tempoh ini.",
+"No payments received in this period.": "Tiada bayaran diterima dalam tempoh ini.",
+"Pick another month or year, or choose a custom date range.": "Pilih bulan atau tahun lain, atau pilih julat tarikh sendiri.",
+"· by day": "· mengikut hari",
+"· by month": "· mengikut bulan",
+"MYR — Malaysian Ringgit": "MYR — Ringgit Malaysia",
+"SGD — Singapore Dollar": "SGD — Dolar Singapura",
+"USD — US Dollar": "USD — Dolar AS",
+"EUR — Euro": "EUR — Euro",
+"GBP — British Pound": "GBP — Paun British",
+"CNY — Chinese Yuan": "CNY — Yuan China",
+"HKD — Hong Kong Dollar": "HKD — Dolar Hong Kong",
+"TWD — New Taiwan Dollar": "TWD — Dolar Taiwan",
+"AUD — Australian Dollar": "AUD — Dolar Australia",
+"IDR — Indonesian Rupiah": "IDR — Rupiah Indonesia",
+"THB — Thai Baht": "THB — Baht Thailand",
+"PHP — Philippine Peso": "PHP — Peso Filipina",
+"JPY — Japanese Yen": "JPY — Yen Jepun",
+"INR — Indian Rupee": "INR — Rupee India",
+"Mar": "Mac",
+"May": "Mei",
+"Aug": "Ogo",
+"Oct": "Okt",
+"Dec": "Dis",
+"Jan": "Jan",
+"Feb": "Feb",
+"Apr": "Apr",
+"Jun": "Jun",
+"Jul": "Jul",
+"Sep": "Sep",
+"Nov": "Nov",
+"Set up e-mail sending in Settings first.": "Sediakan penghantaran e-mel di Tetapan dahulu.",
+"Enter a valid e-mail address.": "Masukkan alamat e-mel yang sah.",
+"Payment amount must be more than zero.": "Amaun bayaran mesti lebih daripada sifar.",
+"This invoice is void.": "Invois ini dibatalkan.",
+"Invoice not found.": "Invois tidak dijumpai.",
+"Payment not found.": "Bayaran tidak dijumpai.",
+"Choose a backup file.": "Pilih fail sandaran.",
+"That file is too large.": "Fail itu terlalu besar.",
+"Please choose an image file.": "Sila pilih fail imej.",
+"That image could not be read.": "Imej itu tidak dapat dibaca.",
+"Choose a date range.": "Pilih julat tarikh.",
+"You already have the latest version.": "Anda sudah menggunakan versi terkini.",
+"Updates are turned off in this copy.": "Kemas kini dimatikan dalam salinan ini.",
+"The update information on the server is not valid.": "Maklumat kemas kini di pelayan tidak sah.",
+"The downloaded file failed the safety check (checksum mismatch). Update cancelled.": "Fail yang dimuat turun gagal semakan keselamatan (checksum tidak sepadan). Kemas kini dibatalkan.",
+"Automatic install only works in the Windows app. Download the new version from GitHub.": "Pemasangan automatik hanya berfungsi dalam aplikasi Windows. Muat turun versi baharu dari GitHub.",
+"Could not replace the app file. Update cancelled; nothing was changed.": "Fail aplikasi tidak dapat diganti. Kemas kini dibatalkan; tiada perubahan dibuat.",
+"This link cannot be opened.": "Pautan ini tidak dapat dibuka.",
+"Welcome to Eazy Invoice! Your Tommy Invoice data was moved over automatically.": "Selamat datang ke Eazy Invoice! Data Tommy Invoice anda telah dipindahkan secara automatik.",
+"Receipts and delivery orders need the fpdf2 package: run  pip install fpdf2 pillow": "Resit dan nota penghantaran memerlukan pakej fpdf2: jalankan  pip install fpdf2 pillow"
+});
+Object.assign(TR.zh,{"Could not read the file.":"无法读取文件。","Could not create the backup.":"无法建立备份。","Download backup":"下载备份"});
+Object.assign(TR.zh,{
+"Dashboard": "首页",
+"Invoices": "发票",
+"Customers": "客户",
+"Items": "商品",
+"Reports": "报表",
+"Settings": "设置",
+"Workspace": "工作区",
+"Quit": "退出",
+"Lock": "锁定",
+"Simple invoicing": "简单开发票",
+"🇲🇾 Made for Malaysia": "🇲🇾 专为马来西亚设计",
+"Eazy Invoice": "Eazy Invoice",
+"Good morning 👋": "早上好 👋",
+"Good afternoon 👋": "下午好 👋",
+"Good evening 👋": "晚上好 👋",
+"New invoice": "新建发票",
+"View all": "查看全部",
+"More": "更多",
+"Let's make your first invoice": "来开第一张发票吧",
+"Start with your business name. That's all — you can add the rest later, when you need it.": "先填写商家名称就可以了，其余资料需要时再补充。",
+"Business name": "商家名称",
+"e.g. Maju Trading": "例如：Maju Trading",
+"Logo": "Logo",
+"(optional)": "（可选）",
+"Upload": "上传",
+"Change": "更换",
+"Currency": "货币",
+"Your business name": "您的商家名称",
+"Address · phone · e-mail": "地址 · 电话 · 电邮",
+"INVOICE": "发票",
+"Total": "总计",
+"Moving from another computer? Restore a backup instead": "换了新电脑？改为恢复备份",
+"Continue": "继续",
+"Your business": "您的商家",
+"Start invoicing": "开始开发票",
+"Made for Malaysia": "专为马来西亚设计",
+"🇲🇾 Made for Malaysia ": "🇲🇾 专为马来西亚设计 ",
+"RM, SST, LHDN e-Invoice details, DuitNow and WhatsApp built in. No account, no cloud — your data stays on this computer.": "内置 RM、SST、LHDN 电子发票资料、DuitNow 和 WhatsApp。无需注册、不上云，资料只保存在这台电脑。",
+"Your first invoice takes about a minute. A short checklist on the dashboard shows what's next — nothing is required up front.": "第一张发票大约一分钟就能完成。首页的简短清单会告诉您下一步，现在什么都不用急着填。",
+"Create": "开票",
+"Pick a customer, add what you sold.": "选客户，填写卖了什么。",
+"Send": "发送",
+"By WhatsApp, e-mail or as a PDF.": "通过 WhatsApp、电邮或 PDF。",
+"Get paid": "收款",
+"Record payments, send receipts.": "记录收款，发送收据。",
+"Private": "隐私",
+"Everything stays on this computer.": "所有资料都留在这台电脑。",
+"Go to dashboard": "进入首页",
+"Create my first invoice": "开我的第一张发票",
+"Please enter your business name.": "请输入商家名称。",
+"You're ready!": "准备就绪！",
+"Get started with Eazy Invoice": "开始使用 Eazy Invoice",
+"Six small steps. Do them in any order.": "六个小步骤，顺序随意。",
+"Hide this checklist": "隐藏清单",
+"Done": "完成",
+"Add your business details": "填写商家资料",
+"Address and phone number appear at the top of every invoice.": "地址和电话会显示在每张发票顶部。",
+"Add details": "填写资料",
+"Tell customers how to pay you": "告诉客户如何付款",
+"Your bank account or DuitNow ID, printed on each invoice.": "银行户口或 DuitNow ID，会印在每张发票上。",
+"Add payment details": "填写付款方式",
+"Add your first customer": "添加第一位客户",
+"Save their details once; they fill in automatically after that.": "客户资料只需填一次，之后自动带入。",
+"Add customer": "添加客户",
+"Create your first invoice": "开第一张发票",
+"Pick the customer, add what you sold. About a minute.": "选客户，填写卖了什么，大约一分钟。",
+"Send it by WhatsApp or e-mail": "通过 WhatsApp 或电邮发送",
+"Open the invoice and press Send. The PDF is ready in one click.": "打开发票按“发送”，一键生成 PDF。",
+"Send invoice": "发送发票",
+"Record a payment": "记录收款",
+"Mark it paid when the money comes in. A receipt is created for you.": "收到钱后标记已付，系统自动生成收据。",
+"Record payment": "记录收款",
+"Hide the checklist?": "隐藏清单？",
+"You can bring it back any time in Settings → Help.": "随时可以在 设置 → 帮助 重新显示。",
+"Hide": "隐藏",
+"Your business details": "商家资料",
+"These appear at the top of every invoice, receipt and delivery order.": "会显示在每张发票、收据和送货单顶部。",
+"Address": "地址",
+"Street, postcode, city": "街道、邮编、城市",
+"Phone": "电话",
+"E-mail": "电邮",
+"Email": "电邮",
+"e.g. 012-345 6789": "例如：012-345 6789",
+"you@business.com": "you@business.com",
+"Registration no.": "注册号",
+"SSM no. (optional)": "SSM 注册号（可选）",
+"Website": "网站",
+"Optional": "可选",
+"Save": "保存",
+"Cancel": "取消",
+"Add at least your address and phone number.": "请至少填写地址和电话。",
+"Business details saved": "商家资料已保存",
+"How customers pay you": "客户付款方式",
+"Printed on every new invoice and added to WhatsApp / e-mail messages.": "会印在每张新发票上，并加入 WhatsApp / 电邮信息。",
+"Payment details": "付款方式",
+"Tip: bank name, account name and number is enough. You can still change it on each invoice.": "提示：填写银行名称、户口名称和号码即可，每张发票仍可单独修改。",
+"Enter your bank or payment details.": "请输入银行或付款资料。",
+"Payment details saved": "付款方式已保存",
+"Your numbers will show up here": "您的数据会显示在这里",
+"Once you create invoices you will see what is outstanding, overdue and paid — all in one place.": "开了发票之后，未收、逾期和已付金额都会集中显示在这里。",
+"Outstanding": "未收款",
+"Overdue": "逾期",
+"Received this month": "本月收款",
+"Invoiced this year": "今年开票",
+"Last 6 months": "近 6 个月",
+"Invoiced": "开票",
+"Received": "收款",
+"Needs attention": "需要处理",
+"All caught up": "全部处理好了",
+"No overdue invoices right now.": "目前没有逾期发票。",
+"Recent invoices": "最近的发票",
+"No invoices yet": "还没有发票",
+"Your latest invoices will show up here.": "最新发票会显示在这里。",
+"Draft": "草稿",
+"Sent": "已发送",
+"Partially paid": "部分付款",
+"Paid": "已付款",
+"Void": "作废",
+"Invoice": "发票",
+"Customer": "客户",
+"Issued": "开具",
+"Due": "到期",
+"Amount": "金额",
+"Balance": "余额",
+"Status": "状态",
+"All": "全部",
+"Unpaid": "未付",
+"Export": "导出",
+"Export all invoices to Excel (CSV)": "把所有发票导出为 Excel（CSV）",
+"Search number or customer…": "搜索编号或客户…",
+"Nothing found": "没有找到",
+"Try another filter or search term.": "换个筛选或关键词试试。",
+"Create your first invoice — it only takes a minute.": "开第一张发票吧，只需一分钟。",
+"Select a customer…": "选择客户…",
+"No customers yet — add one": "还没有客户——先添加一位",
+"＋ Add a new customer…": "＋ 添加新客户…",
+"New": "新增",
+"New customer": "新客户",
+"Invoice number": "发票号码",
+"Issue date": "开具日期",
+"Due date": "到期日",
+"Payment due in": "付款期限",
+"Choose…": "选择…",
+"On receipt": "收到即付",
+"7 days": "7 天",
+"14 days": "14 天",
+"30 days": "30 天",
+"60 days": "60 天",
+"Tip: start typing to pick a saved item": "提示：输入文字即可选择已保存的商品",
+"Description": "项目",
+"Qty": "数量",
+"Price": "单价",
+"Item or service": "商品或服务",
+"Details (optional)": "详情（可选）",
+"Remove": "移除",
+"Add line": "添加一行",
+"Bank name, account name & number, DuitNow / PayNow…": "银行名称、户口名称和号码、DuitNow / PayNow…",
+"Bank name, account name and number, DuitNow / PayNow…": "银行名称、户口名称和号码、DuitNow / PayNow…",
+"Terms & conditions": "条款与条件",
+"Payment terms, late fees, etc.": "付款条款、逾期费用等",
+"Notes": "备注",
+"Shown on the invoice, e.g. a thank-you note": "显示在发票上，例如感谢语",
+"Save as default": "设为默认",
+"Saved as default for new invoices": "已设为新发票的默认值",
+"Subtotal": "小计",
+"Discount": "折扣",
+"Tax name": "税种名称",
+"Tax rate": "税率",
+"Save as draft": "存为草稿",
+"Save & mark as sent": "保存并标记为已发送",
+"Save changes": "保存更改",
+"Invoice created": "发票已建立",
+"Invoice saved": "发票已保存",
+"Please choose a customer.": "请选择客户。",
+"Invoice number is required.": "请填写发票号码。",
+"Every line item needs a description.": "每一行都需要填写项目名称。",
+"Add at least one line item.": "请至少添加一行。",
+"Who is this invoice for?": "这张发票开给谁？",
+"Add your customer once. Next time, just pick them from the list.": "客户只需添加一次，下次直接从列表选择。",
+"Name": "名称",
+"Company": "公司",
+"Person or business name": "个人或公司名称",
+"For sending by e-mail": "用于电邮发送",
+"For WhatsApp, e.g. 012-345 6789": "用于 WhatsApp，例如 012-345 6789",
+"Billing address": "账单地址",
+"Tax / Registration no.": "税号 / 注册号",
+"Private notes": "私人备注",
+"Only you can see this": "只有您看得到",
+"Customer added": "客户已添加",
+"Customer saved": "客户已保存",
+"Customer name is required.": "请填写客户名称。",
+"Edit": "编辑",
+"Print": "打印",
+"PDF": "PDF",
+"Send reminder": "发送提醒",
+"Send balance": "发送余额通知",
+"Mark as sent": "标记为已发送",
+"Back to draft": "退回草稿",
+"Delivery order (PDF)": "送货单（PDF）",
+"Duplicate": "复制",
+"Mark as void": "标记为作废",
+"Restore invoice": "恢复发票",
+"Delete invoice": "删除发票",
+"Ready to send?": "准备发送了吗？",
+"Send it by WhatsApp or e-mail — it's marked as sent automatically.": "通过 WhatsApp 或电邮发送，会自动标记为已发送。",
+"Balance due": "未付余额",
+"Fully paid — thank you!": "已全额付款——谢谢！",
+"This invoice is void": "此发票已作废",
+"Payments & receipts": "收款与收据",
+"Add": "添加",
+"Download receipt (PDF)": "下载收据（PDF）",
+"Send receipt": "发送收据",
+"Remove payment": "删除收款",
+"No payments yet. When the customer pays, record it here and a receipt is created.": "还没有收款。客户付款后在这里记录，系统会自动生成收据。",
+"LHDN e-Invoice": "LHDN 电子发票",
+"Details missing": "资料不完整",
+"Details complete": "资料齐全",
+"All the details MyInvois asks for are filled in.": "MyInvois 需要的资料都已填写。",
+"Eazy Invoice collects these details for you. It does not submit to MyInvois.": "Eazy Invoice 帮您整理这些资料，但不会提交到 MyInvois。",
+"Delivery order": "送货单",
+"Date": "日期",
+"Method": "方式",
+"Note": "备注",
+"Bank transfer": "银行转账",
+"DuitNow / QR": "DuitNow / QR",
+"Cash": "现金",
+"Card": "刷卡",
+"E-wallet": "电子钱包",
+"Cheque": "支票",
+"Other": "其他",
+"Reference number, etc. (optional)": "参考号码等（可选）",
+"A receipt is created automatically. You can send it right after.": "系统会自动生成收据，之后可以直接发送。",
+"Save payment": "保存收款",
+"Payment recorded": "收款已记录",
+"Payment removed": "收款已删除",
+"Not now": "稍后",
+"Send it to your customer now? You can also find it under Payments & receipts.": "现在发给客户吗？之后也可以在“收款与收据”里找到。",
+"Remove payment?": "删除这笔收款？",
+"The invoice balance will go back up by this amount. Its receipt number will not be reused.": "发票余额会加回这笔金额，收据号码不会重复使用。",
+"Marked as sent": "已标记为已发送",
+"Moved back to draft": "已退回草稿",
+"Mark as void?": "标记为作废？",
+"Use this when an invoice was issued by mistake. It stays in your records but no longer counts as money owed.": "发票开错时使用。记录会保留，但不再计入应收款。",
+"Invoice voided": "发票已作废",
+"Copy created as draft": "已复制为草稿",
+"Delete this invoice?": "删除这张发票？",
+"Delete": "删除",
+"Invoice deleted": "发票已删除",
+"Creating PDF…": "正在生成 PDF…",
+"The PDF could not be created. Please try again.": "PDF 生成失败，请再试一次。",
+"Could not create the PDF.": "无法生成 PDF。",
+"WhatsApp": "WhatsApp",
+"Save the PDF": "保存 PDF",
+"Save PDF": "保存 PDF",
+"Open WhatsApp with the message": "打开 WhatsApp 并带入信息",
+"Then attach the PDF in the chat (drag it in, or tap the paperclip).": "然后在聊天中附上 PDF（直接拖进去，或点回形针图标）。",
+"Open WhatsApp": "打开 WhatsApp",
+"WhatsApp number": "WhatsApp 号码",
+"Empty = choose the chat in WhatsApp": "留空 = 在 WhatsApp 里选择聊天",
+"Message": "信息",
+"To": "收件人",
+"customer@email.com": "customer@email.com",
+"Subject": "主题",
+"Send e-mail": "发送电邮",
+"Sending…": "正在发送…",
+"Opens your e-mail app — attach the saved PDF there.": "会打开您的电邮软件，请在那里附上已保存的 PDF。",
+"Send directly with the PDF attached →": "直接发送并自动附上 PDF →",
+"Open e-mail app": "打开电邮软件",
+"WhatsApp is opening…": "正在打开 WhatsApp…",
+"Your e-mail app is opening…": "正在打开电邮软件…",
+"E-mail sent": "电邮已发送",
+"Send a reminder": "发送提醒",
+"Payment recorded ": "收款已记录 ",
+"Search customers…": "搜索客户…",
+"Contact": "联系方式",
+"Edit customer": "编辑客户",
+"No customers yet": "还没有客户",
+"Add the people and businesses you bill. Their details are filled in automatically on each invoice.": "添加您要开票的个人或公司，资料会自动带入每张发票。",
+"Delete customer?": "删除客户？",
+"Customer deleted": "客户已删除",
+"New item": "新商品",
+"Edit item": "编辑商品",
+"Item": "商品",
+"Unit": "单位",
+"No saved items yet": "还没有保存的商品",
+"Save the products and services you sell often, then pick them while creating an invoice.": "保存常卖的商品和服务，开发票时直接选择。",
+"Add your first item": "添加第一个商品",
+"Add item": "添加商品",
+"e.g. Website design": "例如：网站设计",
+"Shown under the item name on invoices (optional)": "显示在发票的商品名称下方（可选）",
+"e.g. hour, pcs, month": "例如：小时、件、月",
+"Item added": "商品已添加",
+"Item saved": "商品已保存",
+"Delete item?": "删除商品？",
+"Existing invoices are not affected.": "已开的发票不受影响。",
+"Item deleted": "商品已删除",
+"Item name is required.": "请填写商品名称。",
+"e-Invoice classification code": "电子发票分类代码",
+"LHDN e-Invoice details": "LHDN 电子发票资料",
+"TIN (Tax Identification No.)": "TIN（税务识别号）",
+"SST registration no.": "SST 注册号",
+"ID type": "证件类型",
+"ID number": "证件号码",
+"Business reg. no. (BRN)": "公司注册号（BRN）",
+"MyKad / NRIC": "身份证（MyKad）",
+"Passport": "护照",
+"Army / police ID": "军警证件",
+"If registered": "如已注册",
+"e.g. C1234567890 or IG…": "例如：C1234567890 或 IG…",
+"e.g. 202401012345": "例如：202401012345",
+"Turn on if you need to issue e-Invoices in Malaysia. Adds the extra fields MyInvois asks for.": "需要在马来西亚开电子发票时开启，会加上 MyInvois 需要的额外栏位。",
+"e-Invoice details": "电子发票资料",
+"— Eazy Invoice collects these; it does not submit to MyInvois": "—— Eazy Invoice 只整理资料，不会提交到 MyInvois",
+"MSIC code": "MSIC 代码",
+"5 digits, e.g. 47190": "5 位数，例如 47190",
+"Business activity description": "业务活动描述",
+"e.g. Retail sale of general goods": "例如：杂货零售",
+"Default classification code": "默认分类代码",
+"Used for items without their own code. 022 = Others.": "用于没有设定代码的商品。022 = 其他。",
+"e.g. C1234567890": "例如：C1234567890",
+"Business profile": "商家资料",
+"Shown at the top of every invoice, receipt and delivery order.": "显示在每张发票、收据和送货单顶部。",
+"Tax ID": "税号",
+"e.g. SSM number": "例如：SSM 注册号",
+"e.g. SST / GST number": "例如：SST / GST 号码",
+"Invoices & numbering": "发票与编号",
+"Used when you create a new invoice. You can change them on each invoice.": "新建发票时使用，每张发票仍可单独修改。",
+"Currency symbol": "货币符号",
+"Payment due (days)": "付款期限（天）",
+"SST, GST, VAT…": "SST、GST、VAT…",
+"Default tax rate (%)": "默认税率（%）",
+"Filled in on every new invoice. You can still change it on each invoice.": "每张新发票都会自动填入，仍可单独修改。",
+"Default notes": "默认备注",
+"Default terms": "默认条款",
+"Numbering": "编号",
+"Invoice prefix": "发票前缀",
+"INV- → INV-0001": "INV- → INV-0001",
+"Next invoice no.": "下一个发票号",
+"Digits": "位数",
+"Receipt prefix": "收据前缀",
+"Next receipt no.": "下一个收据号",
+"Delivery order prefix": "送货单前缀",
+"Next delivery order no.": "下一个送货单号",
+"E-mail sending": "电邮发送",
+"— optional": "—— 可选",
+"Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.": "直接从 Eazy Invoice 发送发票和收据并自动附上 PDF。未设定时会改为打开您的电邮软件。",
+"Ready": "已就绪",
+"Off": "关闭",
+"Quick setup:": "快速设定：",
+"Gmail": "Gmail",
+"Outlook / Microsoft 365": "Outlook / Microsoft 365",
+"Yahoo": "Yahoo",
+"Your e-mail address": "您的电邮地址",
+"you@gmail.com": "you@gmail.com",
+"App password": "应用专用密码",
+"Gmail / Outlook: create an": "Gmail / Outlook：请在账户安全设置中创建",
+"App Password": "App Password（应用专用密码）",
+"in your account security settings. Your normal password will not work.": "。普通登录密码无法使用。",
+"Mail server (SMTP)": "邮件服务器（SMTP）",
+"Port": "端口",
+"587 (most) or 465": "587（大部分）或 465",
+"Sender name": "发件人名称",
+"Send a test e-mail": "发送测试电邮",
+"Remove password": "移除密码",
+"E-mail password removed": "电邮密码已移除",
+"Language · Bahasa · 语言": "Language · Bahasa · 语言",
+"Language": "语言",
+"The app and your documents can use different languages.": "软件界面和单据可以使用不同语言。",
+"App language": "界面语言",
+"Documents & messages to customers": "单据及发给客户的信息",
+"Invoices, receipts, delivery orders, WhatsApp and e-mail messages.": "发票、收据、送货单，以及 WhatsApp 和电邮信息。",
+"Appearance": "外观",
+"Accent colour for the app and your documents.": "软件和单据的主题色。",
+"Custom": "自定义",
+"Save settings": "保存设置",
+"Settings saved": "设置已保存",
+"Security": "安全",
+"No password — anyone using this computer can open Eazy Invoice.": "未设密码——任何使用这台电脑的人都能打开 Eazy Invoice。",
+"A password is required each time you open Eazy Invoice.": "每次打开 Eazy Invoice 都需要输入密码。",
+"Protected": "已保护",
+"Set a password": "设置密码",
+"Change password": "修改密码",
+"Data & export": "资料与导出",
+"Everything is stored on this computer in one SQLite file.": "所有资料都以一个 SQLite 文件保存在这台电脑。",
+"Data file": "资料文件",
+"Kept in this folder no matter where the app is, so you can move or replace the app safely. A copy is also saved automatically every day (last 14 days) in the": "无论软件放在哪里，资料都保存在这个文件夹，所以可以放心移动或替换软件。系统每天也会自动备份一份（保留最近 14 天），存放在",
+"backups": "backups",
+"folder.": "",
+"Download backup": "下载备份",
+"Restore from backup…": "从备份恢复…",
+"Open data folder": "打开资料文件夹",
+"Export to Excel (CSV)": "导出为 Excel（CSV）",
+"Invoice lines": "发票明细",
+"Updates & help": "更新与帮助",
+"Check for updates automatically": "自动检查更新",
+"Looks for a new version when the app opens. Your data is backed up before every update.": "打开软件时检查新版本，每次更新前都会先备份资料。",
+"Check for updates now": "立即检查更新",
+"Checking…": "正在检查…",
+"Show the Get-started checklist": "重新显示新手清单",
+"Automatic update checks on": "已开启自动检查更新",
+"Automatic update checks off": "已关闭自动检查更新",
+"Business name is required.": "请填写商家名称。",
+"Current password": "当前密码",
+"New password": "新密码",
+"Confirm new password": "确认新密码",
+"At least 4 characters": "至少 4 个字符",
+"Save password": "保存密码",
+"Password saved": "密码已保存",
+"Password removed": "密码已移除",
+"You will need this password every time you open Eazy Invoice. There is no way to recover it, so keep it somewhere safe.": "每次打开 Eazy Invoice 都需要这个密码，忘记了无法找回，请妥善保管。",
+"The passwords do not match.": "两次输入的密码不一致。",
+"Current password is incorrect.": "当前密码不正确。",
+"Use at least 4 characters.": "请至少使用 4 个字符。",
+"Restore from backup?": "从备份恢复？",
+"Restore": "恢复",
+"Restoring…": "正在恢复…",
+"Could not restore that file.": "无法恢复这个文件。",
+"Export failed.": "导出失败。",
+"Update available": "有新版本",
+"Later": "稍后",
+"Update now": "立即更新",
+"Download": "下载",
+"Downloading. Please keep this window open.": "正在下载，请不要关闭这个窗口。",
+"Installed. Restarting Eazy Invoice…": "已安装，正在重新启动 Eazy Invoice…",
+"The update is installed. Please open": "更新已安装，请重新打开",
+"again.": "。",
+"Welcome back": "欢迎回来",
+"Password": "密码",
+"Unlock": "解锁",
+"Wrong password. Please try again.": "密码错误，请再试一次。",
+"Quit Eazy Invoice?": "退出 Eazy Invoice？",
+"The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.": "软件将停止运行，资料已保存。需要时再打开 Eazy Invoice 即可。",
+"See you next time": "下次见",
+"Eazy Invoice has stopped. You can close this window.": "Eazy Invoice 已停止，可以关闭这个窗口。",
+"Eazy Invoice has stopped": "Eazy Invoice 已停止",
+"The app is no longer running, so changes can't be saved. Open": "软件已停止运行，更改无法保存。请重新打开",
+"again, then reload this window.": "，然后重新载入这个窗口。",
+"Reload": "重新载入",
+"Eazy Invoice is not running.": "Eazy Invoice 没有在运行。",
+"Something went wrong.": "出了点问题。",
+"This month": "本月",
+"This year": "今年",
+"Last 7 days": "近 7 天",
+"Last 30 days": "近 30 天",
+"Last 90 days": "近 90 天",
+"Monthly": "按月",
+"Yearly": "按年",
+"to": "至",
+"Previous month": "上个月",
+"Next month": "下个月",
+"Invoiced vs received": "开票 vs 收款",
+"Collected": "已收",
+"Invoices in this period": "本期发票",
+"Drafts and void invoices are not counted": "不计草稿和作废发票",
+"From invoices issued in this period": "来自本期开出的发票",
+"Payments dated in this period": "本期日期的收款",
+"New vs previous period": "与上期相比",
+"No change vs previous period": "与上期持平",
+"Same as previous period": "与上期相同",
+"Invoice status": "发票状态",
+"Payments by method": "按方式统计收款",
+"Top customers": "主要客户",
+"Top items": "热销商品",
+"Still unpaid": "仍未付",
+"Tax collected": "已收税款",
+"Export CSV": "导出 CSV",
+"No invoices in this period.": "本期没有发票。",
+"No invoices in this period": "本期没有发票",
+"No invoices in this period to export.": "本期没有可导出的发票。",
+"No customers billed in this period.": "本期没有向客户开票。",
+"No items sold in this period.": "本期没有卖出商品。",
+"No payments received in this period.": "本期没有收到付款。",
+"Pick another month or year, or choose a custom date range.": "请选择其他月份或年份，或自定日期范围。",
+"· by day": "· 按日",
+"· by month": "· 按月",
+"MYR — Malaysian Ringgit": "MYR — 马来西亚令吉",
+"SGD — Singapore Dollar": "SGD — 新加坡元",
+"USD — US Dollar": "USD — 美元",
+"EUR — Euro": "EUR — 欧元",
+"GBP — British Pound": "GBP — 英镑",
+"CNY — Chinese Yuan": "CNY — 人民币",
+"HKD — Hong Kong Dollar": "HKD — 港币",
+"TWD — New Taiwan Dollar": "TWD — 新台币",
+"AUD — Australian Dollar": "AUD — 澳元",
+"IDR — Indonesian Rupiah": "IDR — 印尼盾",
+"THB — Thai Baht": "THB — 泰铢",
+"PHP — Philippine Peso": "PHP — 菲律宾比索",
+"JPY — Japanese Yen": "JPY — 日元",
+"INR — Indian Rupee": "INR — 印度卢比",
+"Mar": "3月",
+"May": "5月",
+"Aug": "8月",
+"Oct": "10月",
+"Dec": "12月",
+"Jan": "1月",
+"Feb": "2月",
+"Apr": "4月",
+"Jun": "6月",
+"Jul": "7月",
+"Sep": "9月",
+"Nov": "11月",
+"Set up e-mail sending in Settings first.": "请先在设置中设定电邮发送。",
+"Enter a valid e-mail address.": "请输入有效的电邮地址。",
+"Payment amount must be more than zero.": "收款金额必须大于零。",
+"This invoice is void.": "此发票已作废。",
+"Invoice not found.": "找不到这张发票。",
+"Payment not found.": "找不到这笔收款。",
+"Choose a backup file.": "请选择备份文件。",
+"That file is too large.": "文件太大。",
+"Please choose an image file.": "请选择图片文件。",
+"That image could not be read.": "无法读取这张图片。",
+"Choose a date range.": "请选择日期范围。",
+"You already have the latest version.": "您已经是最新版本。",
+"Updates are turned off in this copy.": "此版本已关闭更新。",
+"The update information on the server is not valid.": "服务器上的更新资料无效。",
+"The downloaded file failed the safety check (checksum mismatch). Update cancelled.": "下载的文件未通过安全检查（校验码不符），已取消更新。",
+"Automatic install only works in the Windows app. Download the new version from GitHub.": "自动安装只适用于 Windows 版，请到 GitHub 下载新版本。",
+"Could not replace the app file. Update cancelled; nothing was changed.": "无法替换软件文件，已取消更新，没有任何改动。",
+"This link cannot be opened.": "无法打开这个链接。",
+"Welcome to Eazy Invoice! Your Tommy Invoice data was moved over automatically.": "欢迎使用 Eazy Invoice！您的 Tommy Invoice 资料已自动迁移过来。",
+"Receipts and delivery orders need the fpdf2 package: run  pip install fpdf2 pillow": "收据和送货单需要 fpdf2：请执行  pip install fpdf2 pillow"
+});
+TRX.ms.push([/^(\d+) of (\d+) done — nice!$/,"$1 daripada $2 selesai — bagus!"],
+[/^Due (.+)$/,"Tarikh akhir $1"],
+[/^(\d+) days overdue$/,"Lewat $1 hari"],
+[/^(\d+) past due date$/,"$1 melepasi tarikh akhir"],
+[/^(\d+) unpaid invoices?$/,"$1 invois belum dibayar"],
+[/^(\d+) invoices? · (\d+) customers?$/,"$1 invois · $2 pelanggan"],
+[/^(\d+) invoices? · avg (.+)$/,"$1 invois · purata $2"],
+[/^(\d+) invoices? ·$/,"$1 invois ·"],
+[/^(\d+) invoices?$/,"$1 invois"],
+[/^(\d+) customers?$/,"$1 pelanggan"],
+[/^(\d+) payments?$/,"$1 bayaran"],
+[/^Receipt (\S+) is ready\.$/,"Resit $1 sudah sedia."],
+[/^Receipt (\S+)$/,"Resit $1"],
+[/^Send invoice (.+)$/,"Hantar invois $1"],
+[/^Send receipt (.+)$/,"Hantar resit $1"],
+[/^Edit (\S*\d\S*)$/,"Sunting $1"],
+[/^You're ready, (.+)!$/,"Anda sudah sedia, $1!"],
+[/^(.+) is locked\.$/,"$1 dikunci."],
+[/^(.+) will be removed permanently\.$/,"$1 akan dipadam secara kekal."],
+[/^(.+) and its payments will be permanently deleted\. This cannot be undone\.$/,"$1 dan bayarannya akan dipadam secara kekal. Tindakan ini tidak boleh dibatalkan."],
+[/^Add the TIN of (.+)$/,"Tambah TIN bagi $1"],
+[/^Add the BRN \/ NRIC \/ passport no\. of (.+)$/,"Tambah no. BRN / MyKad / pasport bagi $1"],
+[/^Add the address of (.+)$/,"Tambah alamat bagi $1"],
+[/^Add the phone number of (.+)$/,"Tambah nombor telefon bagi $1"],
+[/^Add your TIN \(Settings → Business profile\)$/,"Tambah TIN anda (Tetapan → Profil perniagaan)"],
+[/^Add your registration no\. \(BRN\)$/,"Tambah no. pendaftaran anda (BRN)"],
+[/^Add your MSIC code$/,"Tambah kod MSIC anda"],
+[/^Add your business activity description$/,"Tambah penerangan aktiviti perniagaan anda"],
+[/^Add your business address$/,"Tambah alamat perniagaan anda"],
+[/^Add your phone number$/,"Tambah nombor telefon anda"],
+[/^Eazy Invoice (\S+) · free and open source$/,"Eazy Invoice $1 · percuma dan sumber terbuka"],
+[/^Eazy Invoice (\S+) is available$/,"Eazy Invoice $1 kini tersedia"],
+[/^Version (\S+) — click to install$/,"Versi $1 — klik untuk pasang"],
+[/^You have version (\S+)\. The update downloads, installs and restarts the app by itself — about a minute\. Your data is backed up first and stays exactly as it is\.$/,"Anda menggunakan versi $1. Kemas kini dimuat turun, dipasang dan aplikasi dimulakan semula secara automatik — kira-kira seminit. Data anda disandarkan dahulu dan kekal seperti sedia ada."],
+[/^You have version (\S+)\. Download the new version from GitHub and replace this copy\. Your data stays where it is\.$/,"Anda menggunakan versi $1. Muat turun versi baharu dari GitHub dan gantikan salinan ini. Data anda kekal di tempatnya."],
+[/^Updating to (\S+)…$/,"Mengemas kini ke $1…"],
+[/^Updated to Eazy Invoice (\S+)$/,"Dikemas kini ke Eazy Invoice $1"],
+[/^You have the latest version \((\S+)\)$/,"Anda menggunakan versi terkini ($1)"],
+[/^Saved (.+) to Downloads$/,"$1 disimpan ke folder Downloads"],
+[/^Saved (.+)$/,"Disimpan: $1"],
+[/^Test e-mail sent to (.+)$/,"E-mel ujian dihantar kepada $1"],
+[/^Restored (.+)$/,"Dipulihkan: $1"],
+[/^Amount \((.+)\)$/,"Amaun ($1)"],
+[/^Price \((.+)\)$/,"Harga ($1)"],
+[/^Invoiced (.*\d.*)$/,"Diinvois $1"],
+[/^Received (.*\d.*)$/,"Diterima $1"],
+[/^(.+) unpaid$/,"$1 belum dibayar"],
+[/^(.+) · discounts given (.+)$/,"$1 · diskaun diberi $2"],
+[/^Qty (\S+) · on (\d+) invoices?$/,"Kuantiti $1 · dalam $2 invois"],
+[/^([^\n]*)\nInvoiced: ([^\n]*)\nReceived: ([^\n]*)$/,"$1\nDiinvois: $2\nDiterima: $3"],
+[/^Invoice number (.+) is already used\.$/,"Nombor invois $1 sudah digunakan."],
+[/^This customer has (\d+) invoice\(s\)\. Delete those invoices first\.$/,"Pelanggan ini mempunyai $1 invois. Padam invois tersebut dahulu."],
+[/^Could not check for updates \((.+)\)\. Check your internet connection\.$/,"Tidak dapat menyemak kemas kini ($1). Semak sambungan internet anda."],
+[/^Could not send the e-mail: (.+)$/,"E-mel tidak dapat dihantar: $1"],
+[/^E-mail login failed\..*$/,"Log masuk e-mel gagal. Semak alamat e-mel dan kata laluan di Tetapan (Gmail dan Outlook memerlukan App Password, bukan kata laluan biasa)."],
+[/^Download failed \((.+)\)\. Please try again\.$/,"Muat turun gagal ($1). Sila cuba lagi."],
+[/^Eazy Invoice cannot write to (.+?)\. .*$/,"Eazy Invoice tidak dapat menulis ke $1. Pindahkan aplikasi ke folder milik anda (contohnya Desktop atau Documents), atau muat turun versi baharu dari GitHub."],
+[/^All current data will be replaced with$/,"Semua data semasa akan digantikan dengan"],
+[/^\. Your current data is first saved as a safety copy in the backups folder\.$/,". Data semasa anda disimpan dahulu sebagai salinan keselamatan dalam folder backups."],
+[/^Load your data from$/,"Muatkan data anda daripada"]);
+TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
+[/^Due (.+)$/,"$1 到期"],
+[/^(\d+) days overdue$/,"逾期 $1 天"],
+[/^(\d+) past due date$/,"$1 张已逾期"],
+[/^(\d+) unpaid invoices?$/,"$1 张未付发票"],
+[/^(\d+) invoices? · (\d+) customers?$/,"$1 张发票 · $2 位客户"],
+[/^(\d+) invoices? · avg (.+)$/,"$1 张发票 · 平均 $2"],
+[/^(\d+) invoices? ·$/,"$1 张发票 ·"],
+[/^(\d+) invoices?$/,"$1 张发票"],
+[/^(\d+) customers?$/,"$1 位客户"],
+[/^(\d+) payments?$/,"$1 笔付款"],
+[/^Receipt (\S+) is ready\.$/,"收据 $1 已生成。"],
+[/^Receipt (\S+)$/,"收据 $1"],
+[/^Send invoice (.+)$/,"发送发票 $1"],
+[/^Send receipt (.+)$/,"发送收据 $1"],
+[/^Edit (\S*\d\S*)$/,"编辑 $1"],
+[/^You're ready, (.+)!$/,"$1，准备就绪！"],
+[/^(.+) is locked\.$/,"$1 已锁定。"],
+[/^(.+) will be removed permanently\.$/,"$1 将被永久删除。"],
+[/^(.+) and its payments will be permanently deleted\. This cannot be undone\.$/,"$1 及其收款记录将被永久删除，且无法恢复。"],
+[/^Add the TIN of (.+)$/,"添加 $1 的 TIN"],
+[/^Add the BRN \/ NRIC \/ passport no\. of (.+)$/,"添加 $1 的 BRN / 身份证 / 护照号码"],
+[/^Add the address of (.+)$/,"添加 $1 的地址"],
+[/^Add the phone number of (.+)$/,"添加 $1 的电话号码"],
+[/^Add your TIN \(Settings → Business profile\)$/,"添加您的 TIN（设置 → 商家资料）"],
+[/^Add your registration no\. \(BRN\)$/,"添加您的注册号（BRN）"],
+[/^Add your MSIC code$/,"添加您的 MSIC 代码"],
+[/^Add your business activity description$/,"添加您的业务活动描述"],
+[/^Add your business address$/,"添加您的商家地址"],
+[/^Add your phone number$/,"添加您的电话号码"],
+[/^Eazy Invoice (\S+) · free and open source$/,"Eazy Invoice $1 · 免费开源"],
+[/^Eazy Invoice (\S+) is available$/,"Eazy Invoice $1 已推出"],
+[/^Version (\S+) — click to install$/,"版本 $1 · 点击安装"],
+[/^You have version (\S+)\. The update downloads, installs and restarts the app by itself — about a minute\. Your data is backed up first and stays exactly as it is\.$/,"您目前是 $1 版。更新会自动下载、安装并重启软件，大约一分钟。资料会先备份，完全不受影响。"],
+[/^You have version (\S+)\. Download the new version from GitHub and replace this copy\. Your data stays where it is\.$/,"您目前是 $1 版。请到 GitHub 下载新版本替换这个文件，资料不受影响。"],
+[/^Updating to (\S+)…$/,"正在更新到 $1…"],
+[/^Updated to Eazy Invoice (\S+)$/,"已更新到 Eazy Invoice $1"],
+[/^You have the latest version \((\S+)\)$/,"已经是最新版本（$1）"],
+[/^Saved (.+) to Downloads$/,"已保存 $1 到“下载”文件夹"],
+[/^Saved (.+)$/,"已保存 $1"],
+[/^Test e-mail sent to (.+)$/,"测试电邮已发送到 $1"],
+[/^Restored (.+)$/,"已恢复 $1"],
+[/^Amount \((.+)\)$/,"金额（$1）"],
+[/^Price \((.+)\)$/,"单价（$1）"],
+[/^Invoiced (.*\d.*)$/,"开票 $1"],
+[/^Received (.*\d.*)$/,"收款 $1"],
+[/^(.+) unpaid$/,"$1 未付"],
+[/^(.+) · discounts given (.+)$/,"$1 · 已给折扣 $2"],
+[/^Qty (\S+) · on (\d+) invoices?$/,"数量 $1 · 共 $2 张发票"],
+[/^([^\n]*)\nInvoiced: ([^\n]*)\nReceived: ([^\n]*)$/,"$1\n开票：$2\n收款：$3"],
+[/^Invoice number (.+) is already used\.$/,"发票号码 $1 已被使用。"],
+[/^This customer has (\d+) invoice\(s\)\. Delete those invoices first\.$/,"这位客户有 $1 张发票，请先删除这些发票。"],
+[/^Could not check for updates \((.+)\)\. Check your internet connection\.$/,"无法检查更新（$1），请检查网络连接。"],
+[/^Could not send the e-mail: (.+)$/,"电邮发送失败：$1"],
+[/^E-mail login failed\..*$/,"电邮登录失败。请检查设置中的电邮地址和密码（Gmail 和 Outlook 需要使用应用专用密码，而不是普通密码）。"],
+[/^Download failed \((.+)\)\. Please try again\.$/,"下载失败（$1），请再试一次。"],
+[/^Eazy Invoice cannot write to (.+?)\. .*$/,"Eazy Invoice 无法写入 $1。请把软件移到您自己的文件夹（例如桌面或“文档”），或到 GitHub 下载新版本。"],
+[/^All current data will be replaced with$/,"当前所有资料将被替换为"],
+[/^\. Your current data is first saved as a safety copy in the backups folder\.$/,"。当前资料会先在 backups 文件夹保存一份安全备份。"],
+[/^Load your data from$/,"从这个文件载入资料："]);
+TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
+  [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
+TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],
+  [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'LHDN 分类代码（3 位数）。留空则使用 $1。']);
+boot();
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    main()
