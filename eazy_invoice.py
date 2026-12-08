@@ -3887,12 +3887,20 @@ function exportCsv(kind){
 }
 
 /* ------------------------------------------------------------------ updates */
-let updInfo=null;
+// Checks GitHub when the app opens and every few hours while it stays open (the server caches for 6 h).
+// A new version pops up once per version per run; "Later" leaves the sidebar card. Never interrupts an open
+// dialog or invoice editing: then it waits for the next page change.
+let updInfo=null,updPopped='';
 async function autoUpdateCheck(){
-  if(updInfo!==null)return showUpdBadge();
-  updInfo=false;
-  try{const u=await api('GET','/api/update/check?auto=1');if(u.available){updInfo=u;showUpdBadge()}}catch(e){}
+  try{const u=await api('GET','/api/update/check?auto=1');if(u.available){updInfo=u;showUpdBadge();maybePopUpd()}}catch(e){}
 }
+function maybePopUpd(){
+  if(!updInfo||updPopped===updInfo.latest||!$('#main')||$('.overlay'))return;
+  if(/^#\/?invoices\/(new|\d+\/edit)/.test(location.hash))return;
+  updPopped=updInfo.latest;updateModal(updInfo);
+}
+window.addEventListener('hashchange',()=>setTimeout(maybePopUpd,500));
+setInterval(autoUpdateCheck,3*3600*1000);
 function showUpdBadge(){
   if(!updInfo||!$('.side-foot')||$('#updCard'))return;
   const el=document.createElement('button');el.id='updCard';el.className='upd-card';
