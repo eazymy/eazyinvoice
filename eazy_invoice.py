@@ -3199,6 +3199,13 @@ def watchdog():
 
 # --------------------------------------------------------------------------- native window (pywebview + Microsoft Edge WebView2)
 
+def dialog_file_types(desc, ext):
+    """File-type filters for the Save dialog. pywebview only accepts letters, digits and spaces in a description
+    ("CSV (opens in Excel)" was refused), so anything else is dropped."""
+    desc = re.sub(r"\s+", " ", re.sub(r"[^\w ]+", " ", desc or "")).strip() or "File"
+    return (f"{desc} (*.{ext})", "All files (*.*)") if ext else ("All files (*.*)",)
+
+
 class NativeBridge:
     """Functions the page can call as window.pywebview.api.* when it runs in the native window."""
 
@@ -3208,7 +3215,7 @@ class NativeBridge:
         import webview
         win = STATE.get("window")
         ext = (ext or os.path.splitext(name)[1] or "").lstrip(".")
-        types = (f"{desc} (*.{ext})", "All files (*.*)") if ext else ("All files (*.*)",)
+        types = dialog_file_types(desc, ext)
         mode = webview.FileDialog.SAVE if hasattr(webview, "FileDialog") else webview.SAVE_DIALOG
         folder = os.path.join(os.path.expanduser("~"), "Documents")
         res = win.create_file_dialog(mode, directory=folder if os.path.isdir(folder) else "", save_filename=name, file_types=types)
@@ -3339,16 +3346,29 @@ def smoke_test(win, out):
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
         res["pdfs"] = smoke_pdfs()
         res["companies"] = smoke_companies()
+        res["save_dialog_filters"] = save_dialog_filters_ok()
         res["tray"] = bool(STATE.get("tray_ok"))
         if res["tray"]:  # the close button must hide the window, not quit
             res["close_hides"] = on_window_closing() is False and STATE.get("window") is not None
-        res["ok"] = (res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values()) and all(res["companies"].values())
+        res["ok"] = (res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values()) and all(res["companies"].values()) and res["save_dialog_filters"]
                      and res["tray"] == res.get("close_hides", False))
     except Exception as e:  # noqa
         res["error"] = repr(e)
     with open(out, "w", encoding="utf-8") as f:
         json.dump(res, f, indent=2)
     quit_app()
+
+
+def save_dialog_filters_ok():
+    """Build check: every Save dialog the app opens must pass pywebview's own filter check."""
+    from webview.util import parse_file_type
+    try:
+        for desc, ext in (("CSV (opens in Excel)", "csv"), ("PDF document", "pdf"), ("Eazy Invoice backup", "db"), ("", "")):
+            for t in dialog_file_types(desc, ext):
+                parse_file_type(t)
+        return True
+    except ValueError:
+        return False
 
 
 def webview_available():
