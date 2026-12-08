@@ -2369,7 +2369,8 @@ def smoke_test(win, out):
         res.update(page=bool(ready), bridge=bool(bridge), title=win.evaluate_js("document.title"),
                    lang_switch=bool(win.evaluate_js("!!document.querySelector('[data-lang=zh]')")),
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
-        res["ok"] = res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION
+        res["pdfs"] = smoke_pdfs()
+        res["ok"] = res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values())
     except Exception as e:  # noqa
         res["error"] = repr(e)
     with open(out, "w", encoding="utf-8") as f:
@@ -2383,6 +2384,34 @@ def webview_available():
         return True
     except Exception:  # noqa
         return False
+
+
+def smoke_pdfs():
+    """Build check: set up a sample business and make every kind of PDF (English and Chinese)."""
+    base = f"http://127.0.0.1:{STATE['port']}"
+
+    def call(method, path, body=None, raw=False):
+        req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"X-Eazy": "1", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = r.read()
+        return data if raw else json.loads(data)
+
+    if get_settings().get("onboarded") != "1":
+        call("POST", "/api/onboard", {"company_name": "Kedai Ujian Sdn Bhd", "company_address": "1 Jalan Test, Kuala Lumpur"})
+    cu = call("POST", "/api/customers", {"name": "陈大文 Tan", "phone": "012-345 6789"})
+    inv = call("POST", "/api/invoices", {"customer_id": cu["id"], "number": f"SMOKE-{int(time.time())}", "status": "sent",
+                                         "items": [{"description": "测试 Test item", "qty": 2, "unit_price": 12345}]})
+    pay = call("POST", f"/api/invoices/{inv['id']}/payments", {"amount": 1000})["payments"][0]
+    out = {}
+    for lang in ("en", "zh"):
+        call("PUT", "/api/settings", {"doc_lang": lang})
+        for kind, path in (("invoice", f"/api/invoices/{inv['id']}/pdf"), ("receipt", f"/api/payments/{pay['id']}/receipt"),
+                           ("delivery_order", f"/api/invoices/{inv['id']}/do")):
+            data = call("GET", path, raw=True)
+            out[f"{kind}_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    call("PUT", "/api/settings", {"doc_lang": "en"})
+    return out
 
 
 def run_native_window(url):
