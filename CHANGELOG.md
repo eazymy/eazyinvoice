@@ -6,6 +6,21 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.3.0
+
+- Quotations: send a price before the work (QT-0001…), as a PDF by WhatsApp or e-mail. When the customer agrees,
+  "Convert to invoice" copies it into a new draft invoice in one click
+- Each quotation shows its status: waiting for reply, accepted, declined, expired or invoiced
+- Feedback button (bottom-left): report a problem or suggest an idea. Only your message and the app version are sent
+- The bottom-left version line is shorter so it fits on one line
+
+### 中文
+
+- 报价单：开工前先把价格发给客户（QT-0001…），可以用 WhatsApp 或电邮发 PDF。客户同意后，点"转成发票"，一键生成草稿发票
+- 每张报价单都显示状态：等待回复、已接受、已拒绝、已过期、已开发票
+- 左下角新增"意见反馈"：报告问题或提建议。只会发送你写的内容和软件版本
+- 左下角的版本信息改短了，一行就能显示完
+
 ## 2.2.0
 
 - Every company now has a Delete button (Settings > Companies), including the one you are using and your only one

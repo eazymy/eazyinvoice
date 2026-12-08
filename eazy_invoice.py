@@ -136,6 +136,27 @@ CREATE TABLE IF NOT EXISTS payments (
   receipt_no TEXT DEFAULT '',
   created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS quotes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  number TEXT NOT NULL UNIQUE,
+  customer_id INTEGER REFERENCES customers(id),
+  customer_snapshot TEXT DEFAULT '{}',
+  issue_date TEXT, valid_until TEXT,
+  status TEXT DEFAULT 'draft',
+  discount_type TEXT DEFAULT 'percent', discount_value REAL DEFAULT 0,
+  tax_label TEXT DEFAULT 'Tax', tax_rate REAL DEFAULT 0,
+  notes TEXT DEFAULT '', terms TEXT DEFAULT '',
+  subtotal INTEGER DEFAULT 0, discount_total INTEGER DEFAULT 0, tax_total INTEGER DEFAULT 0, total INTEGER DEFAULT 0,
+  invoice_id INTEGER, sent_at TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS quote_items (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  quote_id INTEGER NOT NULL REFERENCES quotes(id) ON DELETE CASCADE,
+  position INTEGER DEFAULT 0, description TEXT DEFAULT '', details TEXT DEFAULT '',
+  qty REAL DEFAULT 1, unit_price INTEGER DEFAULT 0, amount INTEGER DEFAULT 0,
+  class_code TEXT DEFAULT ''
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -149,6 +170,8 @@ DEFAULT_SETTINGS = {
     "accent": "#035e57",
     # receipts & delivery orders
     "receipt_prefix": "RCT-", "next_receipt": "1", "do_prefix": "DO-", "next_do": "1",
+    # quotations
+    "quote_prefix": "QT-", "next_quote": "1", "quote_valid_days": "30",
     # LHDN e-Invoice preparation (fields stay hidden until einvoice_enabled = 1)
     "einvoice_enabled": "0", "company_sst_no": "", "company_msic": "", "company_activity": "",
     "default_class_code": "022",
@@ -815,7 +838,30 @@ def next_number(c=None):
 NUMBER_SERIES = {  # kind: (prefix setting, next setting, table, column)
     "receipt": ("receipt_prefix", "next_receipt", "payments", "receipt_no"),
     "do": ("do_prefix", "next_do", "invoices", "do_number"),
+    "quote": ("quote_prefix", "next_quote", "quotes", "number"),
 }
+
+
+def peek_number(c, kind):
+    """The number take_number would give, without using it up (shown in the editor for a new quotation)."""
+    pkey, nkey, table, col = NUMBER_SERIES[kind]
+    st = {r[0]: r[1] for r in c.execute("SELECT key,value FROM settings WHERE key IN (?,?,?)", (pkey, nkey, "number_padding"))}
+    prefix = st.get(pkey) if st.get(pkey) is not None else DEFAULT_SETTINGS[pkey]
+    pad = max(min(to_int(st.get("number_padding"), 4), 10), 1)
+    n = max(to_int(st.get(nkey), 1), 1)
+    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=?", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
+        n += 1
+    return f"{prefix}{str(n).zfill(pad)}"
+
+
+def bump_series(c, kind, number):
+    """After saving `number`, move the series on past it (same idea as bump_number for invoices)."""
+    pkey, nkey, _t, _c = NUMBER_SERIES[kind]
+    st = {r[0]: r[1] for r in c.execute("SELECT key,value FROM settings WHERE key IN (?,?)", (pkey, nkey))}
+    prefix = st.get(pkey) if st.get(pkey) is not None else DEFAULT_SETTINGS[pkey]
+    rest = number[len(prefix):] if number.startswith(prefix) else ""
+    if rest.isdigit() and int(rest) + 1 > to_int(st.get(nkey), 1):
+        c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (nkey, str(int(rest) + 1)))
 
 
 def take_number(c, kind):
@@ -878,6 +924,8 @@ def load_invoice(c, inv_id):
     d.setdefault("contact", {"phone": d["customer"].get("phone") or "", "email": d["customer"].get("email") or ""})
     d["items"] = [dict(x) for x in c.execute("SELECT * FROM invoice_items WHERE invoice_id=? ORDER BY position,id", (inv_id,))]
     d["payments"] = [dict(x) for x in c.execute("SELECT * FROM payments WHERE invoice_id=? ORDER BY date DESC,id DESC", (inv_id,))]
+    qr = c.execute("SELECT id, number FROM quotes WHERE invoice_id=? ORDER BY id LIMIT 1", (inv_id,)).fetchone()
+    d["quote"] = dict(qr) if qr else None
     return d
 
 
@@ -986,6 +1034,9 @@ def api_customer_delete(h, q, cid):
         n = c.execute("SELECT COUNT(*) FROM invoices WHERE customer_id=?", (int(cid),)).fetchone()[0]
         if n:
             raise ApiError(f"This customer has {n} invoice(s). Delete those invoices first.")
+        n = c.execute("SELECT COUNT(*) FROM quotes WHERE customer_id=?", (int(cid),)).fetchone()[0]
+        if n:
+            raise ApiError(f"This customer has {n} quotation(s). Delete those quotations first.")
         c.execute("DELETE FROM customers WHERE id=?", (int(cid),))
     return {"ok": True}
 
@@ -1032,6 +1083,24 @@ def api_invoices_list(h, q):
     return rows
 
 
+def parse_items(b):
+    items = []
+    for it in b.get("items") or []:
+        desc = str(it.get("description") or "").strip()
+        details = str(it.get("details") or "").strip()
+        qty = to_float(it.get("qty"), 0)
+        price = to_int(it.get("unit_price"))
+        if not desc and not details and not price:
+            continue
+        if not desc:
+            raise ApiError("Every line item needs a description.")
+        items.append({"description": desc, "details": details, "qty": qty, "unit_price": price,
+                      "amount": int(round(qty * price)), "class_code": str(it.get("class_code") or "").strip()[:10]})
+    if not items:
+        raise ApiError("Add at least one line item.")
+    return items
+
+
 def _save_invoice(h, inv_id=None):
     b = h.body()
     with DB() as c:
@@ -1045,20 +1114,7 @@ def _save_invoice(h, inv_id=None):
             raise ApiError(f"Invoice number {number} is already used.")
         issue = valid_date(b.get("issue_date")) or today()
         due = valid_date(b.get("due_date")) or issue
-        items = []
-        for it in b.get("items") or []:
-            desc = str(it.get("description") or "").strip()
-            details = str(it.get("details") or "").strip()
-            qty = to_float(it.get("qty"), 0)
-            price = to_int(it.get("unit_price"))
-            if not desc and not details and not price:
-                continue
-            if not desc:
-                raise ApiError("Every line item needs a description.")
-            items.append({"description": desc, "details": details, "qty": qty, "unit_price": price,
-                          "amount": int(round(qty * price)), "class_code": str(it.get("class_code") or "").strip()[:10]})
-        if not items:
-            raise ApiError("Add at least one line item.")
+        items = parse_items(b)
         dtype = "fixed" if b.get("discount_type") == "fixed" else "percent"
         dval = to_float(b.get("discount_value"))
         rate = to_float(b.get("tax_rate"))
@@ -1110,6 +1166,7 @@ def api_invoice_get(h, q, iid):
 def api_invoice_delete(h, q, iid):
     with DB() as c:
         c.execute("DELETE FROM invoices WHERE id=?", (int(iid),))
+        c.execute("UPDATE quotes SET invoice_id=NULL WHERE invoice_id=?", (int(iid),))  # the quotation can be converted again
     return {"ok": True}
 
 
@@ -1141,6 +1198,218 @@ def api_invoice_duplicate(h, q, iid):
                   (new_id, int(iid)))
     bump_number(num)
     return {"id": new_id}
+
+
+# --------------------------------------------------------------------------- quotations
+# A quotation has the same lines and totals as an invoice but no payments. "Convert to invoice" copies it into a new draft invoice.
+
+def quote_dict(r):
+    d = dict(r)
+    try:
+        snap = json.loads(d.get("customer_snapshot") or "{}")
+    except ValueError:
+        snap = {}
+    d["customer"] = snap
+    d["customer_name"] = snap.get("name") or "—"
+    st = d["status"]
+    if d.get("invoice_id"):
+        st = "invoiced"
+    elif st == "sent" and d.get("valid_until") and d["valid_until"] < today():
+        st = "expired"
+    d["display_status"] = st
+    d.pop("customer_snapshot", None)
+    return d
+
+
+def load_quote(c, qid):
+    r = c.execute("SELECT * FROM quotes WHERE id=?", (qid,)).fetchone()
+    if not r:
+        raise ApiError("Quotation not found.", 404)
+    d = quote_dict(r)
+    d["contact"] = {"phone": d["customer"].get("phone") or "", "email": d["customer"].get("email") or ""}
+    if d["customer_id"]:
+        cu = c.execute("SELECT phone, email FROM customers WHERE id=?", (d["customer_id"],)).fetchone()
+        if cu:
+            d["contact"] = {"phone": cu["phone"] or d["contact"]["phone"], "email": cu["email"] or d["contact"]["email"]}
+    d["items"] = [dict(x) for x in c.execute("SELECT * FROM quote_items WHERE quote_id=? ORDER BY position,id", (qid,))]
+    d["invoice_number"] = None
+    if d["invoice_id"]:
+        ir = c.execute("SELECT number FROM invoices WHERE id=?", (d["invoice_id"],)).fetchone()
+        d["invoice_number"] = ir["number"] if ir else None
+    return d
+
+
+def api_quotes_list(h, q):
+    with DB() as c:
+        rows = [quote_dict(r) for r in c.execute("SELECT * FROM quotes ORDER BY issue_date DESC, id DESC")]
+    cid = q.get("customer", [""])[0]
+    if cid:
+        rows = [r for r in rows if str(r["customer_id"]) == cid]
+    return rows
+
+
+def _save_quote(h, qid=None):
+    b = h.body()
+    with DB() as c:
+        cust = c.execute("SELECT * FROM customers WHERE id=?", (to_int(b.get("customer_id")),)).fetchone()
+        if not cust:
+            raise ApiError("Please choose a customer.")
+        number = str(b.get("number") or "").strip()
+        if not number:
+            raise ApiError("Quotation number is required.")
+        if c.execute("SELECT 1 FROM quotes WHERE number=? AND id<>?", (number, qid or 0)).fetchone():
+            raise ApiError(f"Quotation number {number} is already used.")
+        issue = valid_date(b.get("issue_date")) or today()
+        valid = valid_date(b.get("valid_until")) or issue
+        items = parse_items(b)
+        dtype = "fixed" if b.get("discount_type") == "fixed" else "percent"
+        dval = to_float(b.get("discount_value"))
+        rate = to_float(b.get("tax_rate"))
+        fields = dict(number=number, customer_id=cust["id"], customer_snapshot=json.dumps({k: cust[k] for k in SNAPSHOT_FIELDS}),
+                      issue_date=issue, valid_until=valid, discount_type=dtype, discount_value=dval,
+                      tax_label=str(b.get("tax_label") or "Tax").strip() or "Tax", tax_rate=rate,
+                      notes=str(b.get("notes") or ""), terms=str(b.get("terms") or ""), **compute_totals(items, dtype, dval, rate))
+        if b.get("status") in ("draft", "sent"):
+            fields["status"] = b["status"]
+            if b["status"] == "sent":
+                fields["sent_at"] = datetime.datetime.now().isoformat(" ", "seconds")
+        if qid:
+            old = c.execute("SELECT status, sent_at FROM quotes WHERE id=?", (qid,)).fetchone()
+            if not old:
+                raise ApiError("Quotation not found.", 404)
+            if old["sent_at"]:
+                fields.pop("sent_at", None)
+            c.execute(f"UPDATE quotes SET {','.join(k + '=?' for k in fields)}, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                      list(fields.values()) + [qid])
+            c.execute("DELETE FROM quote_items WHERE quote_id=?", (qid,))
+        else:
+            fields.setdefault("status", "draft")
+            qid = c.execute(f"INSERT INTO quotes({','.join(fields)}) VALUES({','.join('?' * len(fields))})", list(fields.values())).lastrowid
+        for i, it in enumerate(items):
+            c.execute("INSERT INTO quote_items(quote_id,position,description,details,qty,unit_price,amount,class_code) VALUES(?,?,?,?,?,?,?,?)",
+                      (qid, i, it["description"], it["details"], it["qty"], it["unit_price"], it["amount"], it["class_code"]))
+        bump_series(c, "quote", number)
+        return load_quote(c, qid)
+
+
+def api_quote_create(h, q):
+    return _save_quote(h)
+
+
+def api_quote_update(h, q, qid):
+    return _save_quote(h, int(qid))
+
+
+def api_quote_get(h, q, qid):
+    with DB() as c:
+        return load_quote(c, int(qid))
+
+
+def api_quote_delete(h, q, qid):
+    with DB() as c:
+        c.execute("DELETE FROM quotes WHERE id=?", (int(qid),))
+    return {"ok": True}
+
+
+def api_quote_status(h, q, qid):
+    st = h.body().get("status")
+    if st not in ("draft", "sent", "accepted", "declined"):
+        raise ApiError("Unknown status.")
+    with DB() as c:
+        load_quote(c, int(qid))
+        c.execute("UPDATE quotes SET status=?, sent_at=CASE WHEN ?<>'draft' THEN COALESCE(sent_at, CURRENT_TIMESTAMP) ELSE sent_at END, "
+                  "updated_at=CURRENT_TIMESTAMP WHERE id=?", (st, st, int(qid)))
+        return load_quote(c, int(qid))
+
+
+def api_quote_duplicate(h, q, qid):
+    with DB() as c:
+        src = c.execute("SELECT * FROM quotes WHERE id=?", (int(qid),)).fetchone()
+        if not src:
+            raise ApiError("Quotation not found.", 404)
+        num = take_number(c, "quote")
+        days = to_int(get_settings().get("quote_valid_days"), 30)
+        cols = ["customer_id", "customer_snapshot", "discount_type", "discount_value", "tax_label", "tax_rate",
+                "notes", "terms", "subtotal", "discount_total", "tax_total", "total"]
+        new_id = c.execute(f"INSERT INTO quotes(number,issue_date,valid_until,status,{','.join(cols)}) VALUES(?,?,?,'draft',{','.join('?' * len(cols))})",
+                           [num, today(), (datetime.date.today() + datetime.timedelta(days=days)).isoformat()] + [src[k] for k in cols]).lastrowid
+        c.execute("""INSERT INTO quote_items(quote_id,position,description,details,qty,unit_price,amount,class_code)
+                     SELECT ?,position,description,details,qty,unit_price,amount,class_code FROM quote_items WHERE quote_id=?""",
+                  (new_id, int(qid)))
+    return {"id": new_id}
+
+
+def api_quote_convert(h, q, qid):
+    """Copy the quotation into a new draft invoice (today's date, normal due date) and mark the quotation accepted."""
+    with DB() as c:
+        src = c.execute("SELECT * FROM quotes WHERE id=?", (int(qid),)).fetchone()
+        if not src:
+            raise ApiError("Quotation not found.", 404)
+        if src["invoice_id"] and c.execute("SELECT 1 FROM invoices WHERE id=?", (src["invoice_id"],)).fetchone():
+            return {"id": src["invoice_id"], "existing": True}
+        num = next_number(c)
+        s = get_settings()
+        due = (datetime.date.today() + datetime.timedelta(days=to_int(s.get("default_due_days"), 14))).isoformat()
+        cols = ["customer_id", "customer_snapshot", "discount_type", "discount_value", "tax_label", "tax_rate",
+                "notes", "terms", "subtotal", "discount_total", "tax_total", "total"]
+        inv_id = c.execute(f"INSERT INTO invoices(number,issue_date,due_date,status,{','.join(cols)}) VALUES(?,?,?,'draft',{','.join('?' * len(cols))})",
+                           [num, today(), due] + [src[k] for k in cols]).lastrowid
+        c.execute("""INSERT INTO invoice_items(invoice_id,position,description,details,qty,unit_price,amount,class_code)
+                     SELECT ?,position,description,details,qty,unit_price,amount,class_code FROM quote_items WHERE quote_id=?""",
+                  (inv_id, int(qid)))
+        c.execute("UPDATE quotes SET invoice_id=?, status='accepted', updated_at=CURRENT_TIMESTAMP WHERE id=?", (inv_id, int(qid)))
+    bump_number(num)
+    return {"id": inv_id, "existing": False}
+
+
+def quote_pdf_bytes(qid):
+    with DB() as c:
+        qt = load_quote(c, int(qid))
+    s = get_settings()
+    return qt, need_fpdf(render_doc_pdf, quote_spec(qt, s), s)
+
+
+def api_quote_pdf(h, q, qid):
+    qt, data = quote_pdf_bytes(qid)
+    send_file(h, data, pdf_name(qt["number"]), inline=q.get("inline", [""])[0] == "1")
+
+
+def api_quote_share(h, q, qid):
+    with DB() as c:
+        qt = load_quote(c, int(qid))
+    s = get_settings()
+    L = SHARE_TEXT[doc_lang(s)]
+    company = s.get("company_name") or ""
+    name = (qt["customer"].get("name") or "").strip()
+    v = {"company": company, "no": qt["number"], "total": money(qt["total"], s.get("currency_symbol") or s.get("currency") or ""),
+         "valid": doc_date(s, qt["valid_until"]), "hi": L["hi"].format(name=name) if name else L["hi0"],
+         "bye": L["bye"].format(company=company)}
+    subject, body = (t.format(**v) for t in L["quote"])
+    phone = wa_phone(qt["contact"]["phone"], s.get("currency") or "MYR")
+    enc = urllib.parse.quote(body)
+    return {"kind": "quote", "subject": subject, "message": body, "phone": phone, "phone_raw": qt["contact"]["phone"],
+            "email": qt["contact"]["email"], "whatsapp_url": f"https://wa.me/{phone}?text={enc}" if phone else f"https://wa.me/?text={enc}",
+            "smtp_ready": smtp_ready(s), "pdf_name": pdf_name(qt["number"])}
+
+
+def quote_mark_sent(qid):
+    with DB() as c:
+        c.execute("UPDATE quotes SET status=CASE WHEN status='draft' THEN 'sent' ELSE status END, "
+                  "sent_at=COALESCE(sent_at, CURRENT_TIMESTAMP), updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(qid),))
+
+
+def api_quote_mark_shared(h, q, qid):
+    quote_mark_sent(qid)
+    with DB() as c:
+        return load_quote(c, int(qid))
+
+
+def api_quote_email(h, q, qid):
+    b = h.body()
+    qt, data = quote_pdf_bytes(qid)
+    send_email(get_settings(), b.get("to"), b.get("subject"), b.get("body"), (pdf_name(qt["number"]), data))
+    quote_mark_sent(qid)
+    return {"ok": True}
 
 
 def api_payment_create(h, q, iid):
@@ -1216,7 +1485,21 @@ def api_password(h, q):
     h.send_json({"ok": True, "has_password": bool(new)}, headers=headers)
 
 
+# Feedback: where "Feedback" in the app sends people. GitHub works for everyone; fill these in to also offer WhatsApp / e-mail.
+FEEDBACK_WHATSAPP = ""  # e.g. "60123456789" (country code, no + or spaces)
+FEEDBACK_EMAIL = ""     # e.g. "hello@example.com"
+
+
+def api_feedback(h, q):
+    import platform
+    return {"github": f"https://github.com/{UPDATE_REPO}/issues/new", "whatsapp": FEEDBACK_WHATSAPP, "email": FEEDBACK_EMAIL,
+            "version": APP_VERSION, "os": f"{platform.system()} {platform.release()}".strip()}
+
+
 def api_next_number(h, q):
+    if q.get("kind", [""])[0] == "quote":
+        with DB() as c:
+            return {"number": peek_number(c, "quote")}
     return {"number": next_number()}
 
 
@@ -1505,6 +1788,8 @@ SHARE_TEXT = {
         "partial": ("Invoice {no} - balance {bal}", "{hi}\n\nThank you for your payment so far. The balance for invoice {no} is {bal}, due {due}.{how}{bye}"),
         "receipt": ("Receipt {rno} from {company}", "{hi}\n\nThank you! We have received your payment of {amt} for invoice {no} on {date}.\n\n"
                     "Receipt {rno} is attached for your records.{bye}"),
+        "quote": ("Quotation {no} from {company}", "{hi}\n\nPlease find attached quotation {no} for {total}, valid until {valid}.\n\n"
+                  "Just reply to this message if you would like to go ahead.{bye}"),
     },
     "ms": {
         "hi": "Hai {name},", "hi0": "Hai,", "how": "\n\nButiran pembayaran:\n{info}", "bye": "\n\nTerima kasih,\n{company}",
@@ -1514,6 +1799,8 @@ SHARE_TEXT = {
         "partial": ("Invois {no} - baki {bal}", "{hi}\n\nTerima kasih atas bayaran anda setakat ini. Baki untuk invois {no} ialah {bal}, perlu dibayar sebelum {due}.{how}{bye}"),
         "receipt": ("Resit {rno} daripada {company}", "{hi}\n\nTerima kasih! Kami telah menerima bayaran anda sebanyak {amt} untuk invois {no} pada {date}.\n\n"
                     "Resit {rno} dilampirkan untuk rekod anda.{bye}"),
+        "quote": ("Sebut harga {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan sebut harga {no} berjumlah {total}, sah sehingga {valid}.\n\n"
+                  "Balas sahaja mesej ini jika anda ingin teruskan.{bye}"),
     },
     "zh": {
         "hi": "{name} 您好，", "hi0": "您好，", "how": "\n\n付款方式：\n{info}", "bye": "\n\n谢谢！\n{company}",
@@ -1521,6 +1808,7 @@ SHARE_TEXT = {
         "overdue": ("提醒：发票 {no} 已逾期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）已于 {due} 到期。如您已付款，请忽略此信息，并将付款凭证发给我们。{how}{bye}"),
         "partial": ("发票 {no} 余额 {bal}", "{hi}\n\n感谢您的付款。发票 {no} 尚余 {bal}，请于 {due} 前付清。{how}{bye}"),
         "receipt": ("{company} 收据 {rno}", "{hi}\n\n谢谢！我们已于 {date} 收到您为发票 {no} 支付的 {amt}。\n\n附上收据 {rno}，请妥善保存。{bye}"),
+        "quote": ("{company} 报价单 {no}", "{hi}\n\n附上报价单 {no}，金额 {total}，有效期至 {valid}。\n\n如果没问题，直接回复这条信息就可以了。{bye}"),
     },
 }
 
@@ -1656,7 +1944,8 @@ def api_email_test(h, q):
 def api_open_url(h, q):
     """Open a WhatsApp / mailto link with the system's default handler (WhatsApp Desktop, Outlook, the browser…)."""
     url = str(h.body().get("url") or "")
-    if not (re.match(r"^(https://wa\.me/|https://api\.whatsapp\.com/|mailto:)", url) or url == RELEASES_PAGE):
+    if not (re.match(r"^(https://wa\.me/|https://api\.whatsapp\.com/|mailto:)", url) or url == RELEASES_PAGE
+            or url.startswith(f"https://github.com/{UPDATE_REPO}/issues/new")):
         raise ApiError("This link cannot be opened.")
     if os.name == "nt":
         os.startfile(url)  # noqa
@@ -1916,6 +2205,19 @@ ROUTES = [
     ("POST", r"/api/found-data/import", api_found_import),
     ("POST", r"/api/shortcut", api_shortcut),
     ("POST", r"/api/companies/(main|c[0-9a-f]{8})/delete", api_company_delete),
+    ("GET", r"/api/quotes", api_quotes_list),
+    ("POST", r"/api/quotes", api_quote_create),
+    ("GET", r"/api/quotes/(\d+)", api_quote_get),
+    ("PUT", r"/api/quotes/(\d+)", api_quote_update),
+    ("DELETE", r"/api/quotes/(\d+)", api_quote_delete),
+    ("POST", r"/api/quotes/(\d+)/status", api_quote_status),
+    ("POST", r"/api/quotes/(\d+)/duplicate", api_quote_duplicate),
+    ("POST", r"/api/quotes/(\d+)/convert", api_quote_convert),
+    ("GET", r"/api/quotes/(\d+)/pdf", api_quote_pdf),
+    ("GET", r"/api/quotes/(\d+)/share", api_quote_share),
+    ("POST", r"/api/quotes/(\d+)/shared", api_quote_mark_shared),
+    ("POST", r"/api/quotes/(\d+)/email", api_quote_email),
+    ("GET", r"/api/feedback", api_feedback),
 ]
 
 
@@ -1954,6 +2256,7 @@ table.items{width:100%;border-collapse:collapse;margin-top:24px}
 .items td{padding:11px 10px;border-bottom:1px solid #e2e8f0;vertical-align:top}
 .items tr{page-break-inside:avoid}
 .r{text-align:right;white-space:nowrap}
+.items th.r{text-align:right}
 .num{color:#94a3b8;width:26px}
 .desc{font-weight:600;color:#0f172a}
 .det{color:#64748b;font-size:11.5px;white-space:pre-line;margin-top:1px}
@@ -2015,6 +2318,7 @@ def _rgb(hex_color, default=(3, 94, 87)):
 # Words printed on documents, by document language (Settings → doc_lang). English is the key.
 DOC_TEXT = {
     "ms": {
+        "QUOTATION": "SEBUT HARGA", "Quote to": "Sebut harga kepada", "Valid until": "Sah sehingga",
         "INVOICE": "INVOIS", "RECEIPT": "RESIT", "DELIVERY ORDER": "NOTA PENGHANTARAN", "DRAFT": "DRAF", "PAID": "DIBAYAR", "VOID": "BATAL",
         "Bill to": "Bil kepada", "Received from": "Diterima daripada", "Deliver to": "Hantar kepada",
         "Issue date": "Tarikh invois", "Due date": "Tarikh akhir", "Amount due": "Jumlah perlu dibayar", "Payment date": "Tarikh bayaran",
@@ -2030,6 +2334,7 @@ DOC_TEXT = {
         "Reg. No.": "No. Pendaftaran", "Tax ID": "No. Cukai (TIN)", "SST No.": "No. SST", "Passport": "Pasport",
     },
     "zh": {
+        "QUOTATION": "报价单", "Quote to": "客户", "Valid until": "有效期至",
         "INVOICE": "发票", "RECEIPT": "收据", "DELIVERY ORDER": "送货单", "DRAFT": "草稿", "PAID": "已付款", "VOID": "作废",
         "Bill to": "客户", "Received from": "付款人", "Deliver to": "收货人",
         "Issue date": "开具日期", "Due date": "到期日", "Amount due": "应付金额", "Payment date": "付款日期",
@@ -2150,6 +2455,31 @@ def invoice_spec(inv, s):
         "rows": rows, "totals": invoice_totals(inv, s),
         "blocks": [(T(s, t), v) for t, v in (("Payment details", invoice_payment_info(inv, s)), ("Notes", inv["notes"]),
                                              ("Terms & conditions", inv["terms"])) if v],
+        "signatures": None,
+    }
+
+
+def quote_spec(qt, s):
+    sym = s.get("currency_symbol") or s.get("currency") or ""
+    rows = [{"no": str(i), "description": it["description"], "details": it["details"], "qty": fmt_qty(it["qty"]),
+             "price": money(it["unit_price"], sym), "amount": money(it["amount"], sym)} for i, it in enumerate(qt["items"], 1)]
+    totals = [(T(s, "Subtotal"), money(qt["subtotal"], sym), "n")]
+    if qt["discount_total"]:
+        lab = f'{T(s, "Discount")} ({qt["discount_value"]:g}%)' if qt["discount_type"] == "percent" else T(s, "Discount")
+        totals.append((lab, "-" + money(qt["discount_total"], sym), "n"))
+    if qt["tax_rate"]:
+        totals.append((f'{qt["tax_label"]} ({qt["tax_rate"]:g}%)', money(qt["tax_total"], sym), "n"))
+    totals.append((T(s, "Total"), money(qt["total"], sym), "b"))
+    return {
+        "title": T(s, "QUOTATION"), "number": qt["number"], "file_title": pdf_name(qt["number"])[:-4],
+        "badge": T(s, "DRAFT") if qt["status"] == "draft" else None, "stamp": None, "stamp_kind": None,
+        "party_label": T(s, "Quote to"), "party": qt["customer"],
+        "facts": [(T(s, "Date"), doc_date(s, qt["issue_date"])), (T(s, "Valid until"), doc_date(s, qt["valid_until"]))],
+        "big": (T(s, "Total"), money(qt["total"], sym)),
+        "columns": [("#", 8.0, "L", "no"), (T(s, "Description"), None, "L", "description"), (T(s, "Qty"), 18.0, "R", "qty"),
+                    (T(s, "Price"), 32.0, "R", "price"), (T(s, "Amount"), 34.0, "R", "amount")],
+        "rows": rows, "totals": totals,
+        "blocks": [(T(s, t), v) for t, v in (("Notes", qt["notes"]), ("Terms & conditions", qt["terms"])) if v],
         "signatures": None,
     }
 
@@ -2487,10 +2817,10 @@ def hex_soft(hex_color, alpha=0.07):
     return f"#{mix(r):02x}{mix(g):02x}{mix(b):02x}"
 
 
-def render_invoice_doc(inv, s):
-    """The invoice as an HTML page (preview in the app, printing, and the PDF fallback). Same content as the PDF."""
+def render_invoice_doc(inv, s, spec=None):
+    """The invoice (or quotation) as an HTML page (preview in the app, printing, and the PDF fallback). Same content as the PDF."""
     accent = s.get("accent") if re.fullmatch(r"#[0-9a-fA-F]{6}", s.get("accent") or "") else "#035e57"
-    sp = invoice_spec(inv, s)
+    sp = spec or invoice_spec(inv, s)
     cust = inv["customer"]
     rows = []
     for r in sp["rows"]:
@@ -2655,6 +2985,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with DB() as c:
                     inv = load_invoice(c, int(m.group(1)))
                 return self.send_bytes(render_invoice_doc(inv, get_settings()).encode("utf-8"), "text/html; charset=utf-8")
+            m = re.fullmatch(r"/doc/quote/(\d+)", path)
+            if m and method == "GET":
+                if not self.authed():
+                    raise ApiError("Locked", 401)
+                with DB() as c:
+                    qt = load_quote(c, int(m.group(1)))
+                st = get_settings()
+                return self.send_bytes(render_invoice_doc(qt, st, quote_spec(qt, st)).encode("utf-8"), "text/html; charset=utf-8")
             if not path.startswith("/api/"):
                 raise ApiError("Not found", 404)
             if not self.authed():
@@ -2919,6 +3257,17 @@ def smoke_pdfs():
                            ("delivery_order", f"/api/invoices/{inv['id']}/do")):
             data = call("GET", path, raw=True)
             out[f"{kind}_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    # quotation: PDF in both languages, then "Convert to invoice" must copy the lines and total
+    qt = call("POST", "/api/quotes", {"customer_id": cu["id"], "number": f"SMOKEQ-{int(time.time())}",
+                                      "items": [{"description": "报价 Quote item", "qty": 3, "unit_price": 2500}]})
+    for lang in ("en", "zh"):
+        call("PUT", "/api/settings", {"doc_lang": lang})
+        data = call("GET", f"/api/quotes/{qt['id']}/pdf", raw=True)
+        out[f"quotation_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
+    conv = call("POST", f"/api/quotes/{qt['id']}/convert")
+    made = call("GET", f"/api/invoices/{conv['id']}")
+    out["quotation_to_invoice"] = (made["total"] == qt["total"] == 7500 and len(made["items"]) == 1 and made["status"] == "draft"
+                                   and call("GET", f"/api/quotes/{qt['id']}")["display_status"] == "invoiced")
     call("PUT", "/api/settings", {"doc_lang": "en"})
     return out
 
@@ -3187,6 +3536,15 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .s-draft{background:#eef0f4;color:#64748b}.s-sent{background:var(--blue-soft);color:var(--blue)}
 .s-partial{background:var(--amber-soft);color:var(--amber)}.s-paid{background:var(--green-soft);color:var(--green)}
 .s-overdue{background:var(--red-soft);color:var(--red)}.s-void{background:#eef0f4;color:#94a3b8;text-decoration:line-through}
+.s-accepted{background:var(--green-soft);color:var(--green)}.s-invoiced{background:var(--accent-soft);color:var(--accent)}
+.s-declined{background:var(--red-soft);color:var(--red)}.s-expired{background:var(--amber-soft);color:var(--amber)}
+.fb-opts{display:flex;flex-direction:column;gap:8px;margin-top:14px}
+.fb-opt{display:flex;align-items:center;gap:12px;width:100%;text-align:left;border:1px solid var(--line);background:var(--panel);border-radius:12px;padding:12px 14px;cursor:pointer;color:var(--ink);font:inherit}
+.fb-opt:hover{border-color:var(--accent);background:var(--accent-softer)}
+.fb-opt .fi{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;background:var(--accent-soft);color:var(--accent);flex-shrink:0}
+.fb-opt span.tx{flex:1;display:flex;flex-direction:column;min-width:0}.fb-opt small{color:var(--muted);font-size:12px;margin-top:1px}
+.ver-link+.ver-link{margin-top:0}
+.ver-link{white-space:nowrap}.ver-link span{overflow:hidden;text-overflow:ellipsis}
 
 /* stats */
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
@@ -3473,6 +3831,8 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 <script>
 'use strict';
 const ICONS={
+ quote:'<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6"/><path d="M9 16h4"/>',
+ github:'<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
  dash:'<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
  file:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/>',
  users:'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
@@ -3568,7 +3928,7 @@ const iso=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+Stri
 const today=()=>iso(new Date());
 const addDays=(s,n)=>{const d=new Date(s+'T00:00:00');d.setDate(d.getDate()+(+n||0));return iso(d)};
 const daysBetween=(a,b)=>Math.round((new Date(b+'T00:00:00')-new Date(a+'T00:00:00'))/864e5);
-const LABEL={draft:'Draft',sent:'Sent',partial:'Partially paid',paid:'Paid',overdue:'Overdue',void:'Void'};
+const LABEL={draft:'Draft',sent:'Sent',partial:'Partially paid',paid:'Paid',overdue:'Overdue',void:'Void',accepted:'Accepted',declined:'Declined',expired:'Expired',invoiced:'Invoiced'};
 const chip=s=>`<span class="chip s-${s}">${LABEL[s]||s}</span>`;
 const initials=s=>(s||'?').trim().split(/\s+/).slice(0,2).map(w=>w[0]).join('').toUpperCase();
 
@@ -3653,7 +4013,7 @@ async function boot(){
   }catch(e){ if(!(e instanceof Locked)) $('#root').innerHTML=`<div class="loading">${esc(e.message)}</div>`; }
 }
 function renderShell(){
-  const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
+  const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['quotes','quote','Quotations'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
   $('#root').innerHTML=`<div class="app">
   <aside class="side">
     <div class="logo"><div class="logo-mark">${LOGO}</div><div><b>Eazy Invoice</b><small>🇲🇾 Made for Malaysia</small></div></div>
@@ -3667,13 +4027,15 @@ function renderShell(){
         ${S.has_password?`<button class="btn sm ghost" id="lockBtn" title="Lock">${ic('lock',15)} Lock</button>`:''}
         <button class="btn sm ghost" id="quitBtn" title="Quit">${ic('power',15)} Quit</button>
       </div>
-      <button class="ver-link" id="verBtn">${ic('refresh',13)}<span>Version ${esc(S.version)} · Check for updates</span></button>
+      <button class="ver-link" id="fbBtn" title="Report a problem or suggest an idea">${ic('chat',13)}<span>Feedback</span></button>
+      <button class="ver-link" id="verBtn">${ic('refresh',13)}<span>v${esc(S.version)} · Check for updates</span></button>
     </div>
   </aside>
   <main class="main" id="main"></main></div>`;
   showUpdBadge();
   $('#bizBtn').onclick=e=>{e.stopPropagation();openCoMenu()};
   $('#verBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
+  $('#fbBtn').onclick=feedbackModal;
   const lb=$('#lockBtn');if(lb)lb.onclick=async()=>{await api('POST','/api/logout');renderLock()};
   $('#quitBtn').onclick=async()=>{
     if(!await confirmBox('Quit Eazy Invoice?','The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.','Quit',false))return;
@@ -3770,6 +4132,10 @@ async function route(){
     else if(p[0]==='invoices'&&p[1]&&p[2]==='edit') await pgEditor(+p[1]);
     else if(p[0]==='invoices'&&p[1]) await pgView(+p[1],qs);
     else if(p[0]==='invoices') await pgInvoices(qs);
+    else if(p[0]==='quotes'&&p[1]==='new') await pgEditor(null,qs,'quote');
+    else if(p[0]==='quotes'&&p[1]&&p[2]==='edit') await pgEditor(+p[1],null,'quote');
+    else if(p[0]==='quotes'&&p[1]) await pgQuoteView(+p[1]);
+    else if(p[0]==='quotes') await pgQuotes(qs);
     else if(p[0]==='customers') await pgCustomers();
     else if(p[0]==='items') await pgItems();
     else if(p[0]==='reports') await pgReports();
@@ -3886,28 +4252,30 @@ async function pgInvoices(qs){
 }
 
 /* ------------------------------------------------------------------ invoice editor */
-async function pgEditor(id,qs){
+async function pgEditor(id,qs,kind){
+  const Q=kind==='quote',base=Q?'/api/quotes':'/api/invoices',home=Q?'#/quotes':'#/invoices';  // the same editor makes quotations
   const [customers,products]=await Promise.all([api('GET','/api/customers'),api('GET','/api/products')]);
   let inv;
-  if(id) inv=await api('GET','/api/invoices/'+id);
+  if(id){inv=await api('GET',base+'/'+id);if(Q)inv.due_date=inv.valid_until}
   else{
-    const n=await api('GET','/api/next-number');
-    inv={number:n.number,customer_id:qs&&qs.get('customer')||'',issue_date:today(),due_date:addDays(today(),S.default_due_days||14),status:'draft',
+    const n=await api('GET',Q?'/api/next-number?kind=quote':'/api/next-number');
+    inv={number:n.number,customer_id:qs&&qs.get('customer')||'',issue_date:today(),due_date:addDays(today(),Q?(S.quote_valid_days||30):(S.default_due_days||14)),status:'draft',
       discount_type:'percent',discount_value:0,tax_label:S.tax_label||'Tax',tax_rate:parseFloat(S.default_tax_rate)||0,
       notes:S.default_notes||'',terms:S.default_terms||'',items:[]};
   }
   let items=(inv.items.length?inv.items:[{description:'',details:'',qty:1,unit_price:0}]).map(i=>({description:i.description,details:i.details||'',qty:String(i.qty),price:fromCents(i.unit_price),class_code:i.class_code||''}));
   const custOpts=()=>`<option value="">${customers.length?'Select a customer…':'No customers yet — add one'}</option>`+customers.map(c=>`<option value="${c.id}" ${String(c.id)===String(inv.customer_id)?'selected':''}>${esc(c.name)}${c.company&&c.company!==c.name?' — '+esc(c.company):''}</option>`).join('')
     +`<option value="__new">＋ Add a new customer…</option>`;
-  page(id?`Edit ${esc(inv.number)}`:'New invoice','',`
+  page(id?`Edit ${esc(inv.number)}`:Q?'New quotation':'New invoice','',`
   <div class="card"><div class="card-b" style="padding:22px">
     <div class="row c4">
       <div class="f span2"><label>Customer <em>*</em></label><div style="display:flex;gap:8px"><select class="in" id="cust">${custOpts()}</select><button class="btn" id="newCust" title="New customer">${ic('plus',16)} New</button></div><div class="hint" id="custInfo"></div></div>
-      ${field('Invoice number','number',inv.number,{req:1})}
+      ${field(Q?'Quotation number':'Invoice number','number',inv.number,{req:1})}
       <div></div>
-      ${field('Issue date','issue_date',inv.issue_date,{type:'date'})}
-      ${field('Due date','due_date',inv.due_date,{type:'date'})}
-      ${field('Payment due in','due_quick','',{type:'select',options:[['','Choose…'],['0','On receipt'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days']]})}
+      ${field(Q?'Date':'Issue date','issue_date',inv.issue_date,{type:'date'})}
+      ${field(Q?'Valid until':'Due date','due_date',inv.due_date,{type:'date'})}
+      ${Q?field('Valid for','due_quick','',{type:'select',options:[['','Choose…'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days'],['90','90 days']]})
+        :field('Payment due in','due_quick','',{type:'select',options:[['','Choose…'],['0','On receipt'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days']]})}
     </div>
   </div></div>
   <div class="card" style="margin-top:16px"><div class="card-h"><h3>Items</h3>${products.length?'<span class="muted" style="font-size:12.5px">Tip: start typing to pick a saved item</span>':''}</div><div class="card-b" style="overflow-x:auto">
@@ -3917,8 +4285,8 @@ async function pgEditor(id,qs){
   </div></div>
   <div class="row c2" style="margin-top:16px;align-items:start">
     <div class="card"><div class="card-b" style="display:flex;flex-direction:column;gap:14px;padding:22px">
-      ${presetField('Payment details','payment_info','payment_info',inv.payment_info??S.payment_info,'Bank name, account name & number, DuitNow / PayNow…')}
-      ${presetField('Terms & conditions','terms','default_terms',inv.terms,'Payment terms, late fees, etc.')}
+      ${Q?'':presetField('Payment details','payment_info','payment_info',inv.payment_info??S.payment_info,'Bank name, account name & number, DuitNow / PayNow…')}
+      ${presetField('Terms & conditions','terms','default_terms',inv.terms,Q?'Deposit, delivery time, what is included, etc.':'Payment terms, late fees, etc.')}
       ${presetField('Notes','notes','default_notes',inv.notes,'Shown on the invoice, e.g. a thank-you note')}
     </div></div>
     <div class="card"><div class="card-b totals" style="padding:22px">
@@ -3928,10 +4296,10 @@ async function pgEditor(id,qs){
       <div class="ln grand"><span>Total</span><span id="tTot"></span></div>
     </div></div>
   </div>
-  <div class="sticky-bar"><a class="btn ghost" href="${id?'#/invoices/'+id:'#/invoices'}">Cancel</a>
+  <div class="sticky-bar"><a class="btn ghost" href="${id?home+'/'+id:home}">Cancel</a>
     ${inv.status==='draft'?`<button class="btn" id="saveDraft">Save as draft</button><button class="btn primary" id="saveSend">${ic('send',15)} Save &amp; mark as sent</button>`
       :`<button class="btn primary" id="saveDraft">${ic('check',16)} Save changes</button>`}</div>`,
-  `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${id?esc(inv.number):'New'}</span>`);
+  `<a href="${home}">${Q?'Quotations':'Invoices'}</a>${ic('right',13)}<span>${id?esc(inv.number):'New'}</span>`);
 
   const custInfo=()=>{const c=customers.find(c=>String(c.id)===$('#cust').value);$('#custInfo').textContent=c?[c.email,c.phone].filter(Boolean).join(' · ')||'No contact details':''};
   const addCust=()=>customerModal(null,c=>{customers.push(c);inv.customer_id=c.id;$('#cust').innerHTML=custOpts();custInfo()});
@@ -3970,13 +4338,14 @@ async function pgEditor(id,qs){
   ['dval','dtype','trate'].forEach(x=>$('#'+x).oninput=calc);
   const save=async(status,btn)=>{
     const dt=$('#dtype').value;
-    const body={customer_id:$('#cust').value,number:$('[name=number]').value,issue_date:$('[name=issue_date]').value,due_date:$('[name=due_date]').value,
+    const body={customer_id:$('#cust').value,number:$('[name=number]').value,issue_date:$('[name=issue_date]').value,[Q?'valid_until':'due_date']:$('[name=due_date]').value,
       discount_type:dt,discount_value:dt==='fixed'?toCents($('#dval').value):parseFloat($('#dval').value)||0,tax_label:$('#tlabel').value,tax_rate:parseFloat($('#trate').value)||0,
-      notes:$('[name=notes]').value,terms:$('[name=terms]').value,payment_info:$('[name=payment_info]').value,
+      notes:$('[name=notes]').value,terms:$('[name=terms]').value,
       items:items.map(i=>({description:i.description,details:i.details,qty:parseFloat(i.qty)||0,unit_price:toCents(i.price),class_code:i.class_code||''}))};
+    if(!Q)body.payment_info=$('[name=payment_info]').value;
     if(status)body.status=status;
     btn.disabled=true;
-    try{const r=await api(id?'PUT':'POST',id?'/api/invoices/'+id:'/api/invoices',body);toast(id?'Invoice saved':'Invoice created');location.hash='#/invoices/'+r.id}
+    try{const r=await api(id?'PUT':'POST',id?base+'/'+id:base,body);toast(Q?(id?'Quotation saved':'Quotation created'):(id?'Invoice saved':'Invoice created'));location.hash=home+'/'+r.id}
     catch(e){fail(e)}finally{btn.disabled=false}
   };
   $('#saveDraft').onclick=e=>save(inv.status==='draft'?'draft':null,e.currentTarget);
@@ -4027,6 +4396,7 @@ async function pgView(id,qs){
         <div class="kv" style="margin-top:10px"><span>Issued</span><b>${fmtDate(inv.issue_date)}</b></div>
         <div class="kv"><span>Due</span><b>${fmtDate(inv.due_date)}</b></div>
         ${inv.do_number?`<div class="kv"><span>Delivery order</span><b>${esc(inv.do_number)}</b></div>`:''}
+        ${inv.quote?`<div class="kv"><span>From quotation</span><b><a href="#/quotes/${inv.quote.id}" style="color:var(--accent)">${esc(inv.quote.number)}</a></b></div>`:''}
       </div></div>
     </div></div>`,
   `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${esc(inv.number)}</span>`);
@@ -4158,6 +4528,126 @@ async function sendModal({title,share,pdf,email,after}){
   // closing the dialog after an action refreshes the page (e.g. draft → sent)
   $$('[data-x],[data-ok]',el).forEach(b=>b.addEventListener('click',()=>{if(acted&&after)route()}));
   return el;
+}
+
+/* ------------------------------------------------------------------ quotations */
+// A quotation is sent before the work. When the customer agrees, "Convert to invoice" copies it into a new draft invoice.
+function quoteTable(rows){
+  return `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Quotation</th><th>Customer</th><th>Date</th><th>Valid until</th><th class="r">Amount</th><th>Status</th></tr></thead><tbody>
+  ${rows.map(i=>`<tr class="click" data-go="#/quotes/${i.id}"><td class="strong">${esc(i.number)}</td><td>${esc(i.customer_name)}</td><td class="muted">${fmtDate(i.issue_date)}</td><td class="muted">${fmtDate(i.valid_until)}</td>
+   <td class="r strong">${money(i.total)}</td><td>${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
+}
+async function pgQuotes(qs){
+  const all=await api('GET','/api/quotes');
+  let f=qs.get('f')||'all',q='';
+  const groups={all:()=>true,draft:i=>i.display_status==='draft',sent:i=>i.display_status==='sent',accepted:i=>['accepted','invoiced'].includes(i.display_status),closed:i=>['declined','expired'].includes(i.display_status)};
+  const names={all:'All',draft:'Draft',sent:'Waiting for reply',accepted:'Accepted',closed:'Declined / expired'};
+  const newBtn=`<a class="btn primary" href="#/quotes/new">${ic('plus',16)} New quotation</a>`;
+  page('Quotations',newBtn,`<div class="card">
+    <div class="toolbar"><div class="tabs" id="tabs"></div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search number or customer…"></div></div><div id="list"></div></div>`);
+  const draw=()=>{
+    $('#tabs').innerHTML=Object.keys(groups).map(k=>`<button data-f="${k}" class="${k===f?'on':''}">${names[k]}<span class="n">${all.filter(groups[k]).length}</span></button>`).join('');
+    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;draw()});
+    const ql=q.toLowerCase();
+    const rows=all.filter(groups[f]).filter(i=>!ql||i.number.toLowerCase().includes(ql)||i.customer_name.toLowerCase().includes(ql));
+    $('#list').innerHTML=rows.length?quoteTable(rows):(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
+      emptyState('quote','No quotations yet','Send your price first. When the customer agrees, turn the quotation into an invoice with one click.',newBtn));
+    bindRows();
+  };
+  $('#q').oninput=e=>{q=e.target.value;draw()};
+  draw();
+}
+async function pgQuoteView(id){
+  const qt=await api('GET','/api/quotes/'+id);
+  const st=qt.display_status,conv=!!qt.invoice_number;
+  const note=conv?`Turned into invoice ${qt.invoice_number}`:st==='expired'?`Expired on ${fmtDate(qt.valid_until)}`:st==='accepted'?'Accepted — convert it to an invoice when you are ready.'
+    :st==='declined'?'The customer declined this quotation.':`Valid until ${fmtDate(qt.valid_until)}`;
+  page(`${esc(qt.number)} &nbsp;${chip(st)}`,`
+    <a class="btn" href="#/quotes/${id}/edit">${ic('edit',15)} Edit</a>
+    <button class="btn" id="printBtn">${ic('printer',15)} Print</button>
+    <button class="btn" id="pdfBtn">${ic('download',15)} PDF</button>
+    <button class="btn ${st==='draft'?'primary':''}" id="sendBtn">${ic('send',15)} Send</button>
+    ${conv?`<a class="btn primary" href="#/invoices/${qt.invoice_id}">${ic('file',15)} Open invoice</a>`:`<button class="btn ${st==='draft'?'':'primary'}" id="convBtn">${ic('file',15)} Convert to invoice</button>`}
+    <div class="menu-wrap"><button class="btn" id="moreBtn" title="More">${ic('more',16)}</button><div class="menu" id="menu">
+      ${qt.status==='draft'?`<button data-act="sent">${ic('check',16)} Mark as sent</button>`:''}
+      ${!conv&&qt.status!=='accepted'?`<button data-act="accepted">${ic('check',16)} Mark as accepted</button>`:''}
+      ${!conv&&qt.status!=='declined'?`<button data-act="declined">${ic('ban',16)} Mark as declined</button>`:''}
+      ${!conv&&qt.status!=='draft'?`<button data-act="draft">${ic('undo',16)} Back to draft</button>`:''}
+      <button data-act="dup">${ic('copy',16)} Duplicate</button>
+      <hr><button data-act="del" class="danger">${ic('trash',16)} Delete quotation</button></div></div>`,
+  `<div class="view">
+    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/quote/${id}?v=${Date.now()}"></iframe></div></div></div>
+    <div style="display:flex;flex-direction:column;gap:16px">
+      ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by WhatsApp or e-mail — it's marked as sent automatically.</span></div></div>`
+        :!conv&&st!=='declined'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Customer said yes?</b><span>Click Convert to invoice. The items and prices are copied into a new draft invoice.</span></div></div>`:''}
+      <div class="card"><div class="card-b">
+        <div class="muted" style="font-size:13px">Quotation total</div><div class="big-bal">${money(qt.total)}</div>
+        <div class="muted" style="font-size:12.5px">${st==='expired'||st==='declined'?`<span style="color:var(--red);font-weight:600">${esc(note)}</span>`:esc(note)}</div>
+        ${conv?`<div class="kv" style="margin-top:12px"><span>Invoice</span><b><a href="#/invoices/${qt.invoice_id}" style="color:var(--accent)">${esc(qt.invoice_number)}</a></b></div>`:''}
+      </div></div>
+      <div class="card"><div class="card-h"><h3>Customer</h3></div><div class="card-b" style="padding-top:10px">
+        <div style="font-weight:600">${esc(qt.customer.name)}</div>
+        <div class="muted" style="font-size:13px;white-space:pre-line;margin-top:4px">${esc([qt.customer.company,qt.contact.email,qt.contact.phone,qt.customer.address].filter(Boolean).join('\n'))}</div>
+        <div class="kv" style="margin-top:10px"><span>Date</span><b>${fmtDate(qt.issue_date)}</b></div>
+        <div class="kv"><span>Valid until</span><b>${fmtDate(qt.valid_until)}</b></div>
+      </div></div>
+    </div></div>`,
+  `<a href="#/quotes">Quotations</a>${ic('right',13)}<span>${esc(qt.number)}</span>`);
+
+  const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
+  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-52;const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
+    let h=1123;try{h=Math.max(1123,frame.contentDocument.documentElement.scrollHeight)}catch(e){}frame.style.height=h+'px';sc.style.height=(h*s)+'px';sc.style.width=(794*s)+'px'};
+  const ro=new ResizeObserver(fit);ro.observe(wrap);frame.onload=fit;
+  $('#printBtn').onclick=()=>{
+    const oldTitle=document.title;document.title=pdfName(qt.number).slice(0,-4);
+    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open('/doc/quote/'+id)}
+    finally{setTimeout(()=>{document.title=oldTitle},1000)}
+  };
+  $('#pdfBtn').onclick=e=>savePdf(`/api/quotes/${id}/pdf`,pdfName(qt.number),e.currentTarget);
+  $('#sendBtn').onclick=()=>sendModal({title:'Send quotation '+qt.number,share:`/api/quotes/${id}/share`,pdf:`/api/quotes/${id}/pdf`,
+    email:`/api/quotes/${id}/email`,after:async()=>{if(qt.status==='draft'){await api('POST',`/api/quotes/${id}/shared`);toast('Marked as sent')}route()}});
+  const convert=async btn=>{if(btn)btn.disabled=true;
+    try{const r=await api('POST',`/api/quotes/${id}/convert`);toast(r.existing?'This quotation already has an invoice':'Invoice created as a draft — check it, then send');location.hash=`#/invoices/${r.id}`}
+    catch(e){fail(e)}finally{if(btn)btn.disabled=false}};
+  const cb=$('#convBtn');if(cb)cb.onclick=e=>convert(e.currentTarget);
+  const menu=$('#menu');
+  $('#moreBtn').onclick=e=>{e.stopPropagation();menu.classList.toggle('open')};
+  $$('[data-act]',menu).forEach(b=>b.onclick=async()=>{
+    menu.classList.remove('open');const a=b.dataset.act;
+    try{
+      if(['sent','draft','accepted','declined'].includes(a)){await api('POST',`/api/quotes/${id}/status`,{status:a});
+        toast({sent:'Marked as sent',draft:'Moved back to draft',accepted:'Marked as accepted',declined:'Marked as declined'}[a]);route()}
+      else if(a==='dup'){const r=await api('POST',`/api/quotes/${id}/duplicate`);toast('Copy created as draft');location.hash=`#/quotes/${r.id}/edit`}
+      else if(a==='del'){if(!await confirmBox('Delete this quotation?',`${esc(qt.number)} will be permanently deleted. This cannot be undone.${conv?' Its invoice stays.':''}`))return;
+        await api('DELETE','/api/quotes/'+id);toast('Quotation deleted');location.hash='#/quotes'}
+    }catch(e){fail(e)}
+  });
+}
+
+/* ------------------------------------------------------------------ feedback */
+// GitHub works for everyone; WhatsApp and e-mail show only when FEEDBACK_WHATSAPP / FEEDBACK_EMAIL are filled in (Python side).
+async function feedbackModal(){
+  let f;try{f=await api('GET','/api/feedback')}catch(e){return fail(e)}
+  const info=`Eazy Invoice ${f.version} · ${f.os} · ${LANG}`;
+  const opts=[];
+  if(f.whatsapp)opts.push(['wa','chat','WhatsApp','Chat with us directly.']);
+  if(f.email)opts.push(['em','mail','E-mail',f.email]);
+  opts.push(['gh','github','GitHub','Post it on our public page. Needs a free GitHub account.']);
+  const el=modal({title:'Send feedback',ok:'Close',cancel:'',body:`
+    <p class="muted" style="margin:0 0 12px">Found a problem, or have an idea to make Eazy Invoice better? Tell us. Every message is read.</p>
+    ${field('Your message','fb_msg','',{type:'textarea',attrs:'rows="5"',ph:'What happened, or what would you like Eazy Invoice to do?'})}
+    <div class="fb-opts">${opts.map(o=>`<button class="fb-opt" data-fb="${o[0]}"><span class="fi">${ic(o[1],18)}</span><span class="tx"><b>Send with ${o[2]}</b><small>${esc(o[3])}</small></span>${ic('right',15)}</button>`).join('')}</div>
+    <div class="hint muted" style="font-size:12px;margin-top:12px">${ic('shield',12)} Only your message and the app version are sent — never your invoices or customers.</div>`,onOk:()=>{}});
+  $('[data-ok]',el).className='btn';
+  $$('[data-fb]',el).forEach(b=>b.onclick=async()=>{
+    const msg=$('[name=fb_msg]',el).value.trim();
+    if(!msg){toast('Please write your message first.');$('[name=fb_msg]',el).focus();return}
+    const text=`${msg}\n\n— ${info}`,k=b.dataset.fb;
+    const url=k==='wa'?`https://wa.me/${f.whatsapp}?text=${encodeURIComponent(text)}`
+      :k==='em'?`mailto:${f.email}?subject=${encodeURIComponent('Eazy Invoice feedback')}&body=${encodeURIComponent(text)}`
+      :`${f.github}?title=${encodeURIComponent(msg.split('\n')[0].slice(0,80))}&body=${encodeURIComponent(msg+'\n\n---\n'+info)}`;
+    try{await api('POST','/api/open-url',{url});toast('Opening… thank you for your feedback!');el.remove()}catch(e){fail(e)}
+  });
 }
 
 /* ------------------------------------------------------------------ customers */
@@ -5810,12 +6300,22 @@ TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
 [/^Load your data from$/,"从这个文件载入资料："]);
 Object.assign(TR.ms,{"Switch company": "Tukar syarikat", "Your companies": "Syarikat anda", "New company": "Syarikat baharu", "Add a company": "Tambah syarikat", "Manage companies": "Urus syarikat", "Companies": "Syarikat", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "Setiap syarikat ada invois, pelanggan, penomboran dan tetapan sendiri. Tukar dari sudut kiri bawah.", "Open now": "Sedang dibuka", "Open": "Buka", "Delete company": "Padam syarikat", "Only one company. Add another to switch between them from the bottom-left corner.": "Hanya satu syarikat. Tambah satu lagi untuk bertukar antara syarikat dari sudut kiri bawah.", "Delete this company?": "Padam syarikat ini?", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "Semua invois, pelanggan, item dan tetapannya akan dibuang daripada Eazy Invoice. Satu salinan fail data disimpan dalam folder deleted-companies.", "Type the company name to delete": "Taip nama syarikat untuk memadam", "To confirm, type the company name below:": "Untuk mengesahkan, taip nama syarikat di bawah:", "Company name": "Nama syarikat", "That company's password": "Kata laluan syarikat itu", "This company is protected by a password.": "Syarikat ini dilindungi kata laluan.", "The company name does not match. Type it exactly as shown.": "Nama syarikat tidak sepadan. Taip tepat seperti yang ditunjukkan.", "Wrong password for that company.": "Kata laluan salah untuk syarikat itu.", "Open another company first. The company you are using cannot be deleted.": "Buka syarikat lain dahulu. Syarikat yang sedang digunakan tidak boleh dipadam.", "This is your only company.": "Ini satu-satunya syarikat anda.", "That company was not found.": "Syarikat itu tidak dijumpai.", "Open another company": "Buka syarikat lain", "Add a new company": "Tambah syarikat baharu", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "Ia ada invois, pelanggan, penomboran dan tetapan sendiri. Mulakan dengan namanya — yang lain boleh kemudian.", "Password protected": "Dilindungi kata laluan"});
 Object.assign(TR.zh,{"Switch company": "切换公司", "Your companies": "你的公司", "New company": "新公司", "Add a company": "添加公司", "Manage companies": "管理公司", "Companies": "公司", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "每家公司有自己的发票、客户、编号和设置。在左下角切换。", "Open now": "使用中", "Open": "打开", "Delete company": "删除公司", "Only one company. Add another to switch between them from the bottom-left corner.": "目前只有一家公司。添加另一家后，就能在左下角切换。", "Delete this company?": "删除这家公司？", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "它的所有发票、客户、商品和设置都会从 Eazy Invoice 移除。资料文件会另存一份在 deleted-companies 文件夹里。", "Type the company name to delete": "输入公司名称来删除", "To confirm, type the company name below:": "请在下面输入公司名称来确认：", "Company name": "公司名称", "That company's password": "这家公司的密码", "This company is protected by a password.": "这家公司设了密码。", "The company name does not match. Type it exactly as shown.": "公司名称不一致，请照上面显示的输入。", "Wrong password for that company.": "这家公司的密码不对。", "Open another company first. The company you are using cannot be deleted.": "请先打开另一家公司。正在使用的公司不能删除。", "This is your only company.": "这是你唯一的公司。", "That company was not found.": "找不到这家公司。", "Open another company": "打开另一家公司", "Add a new company": "添加新公司", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "它会有自己的发票、客户、编号和设置。先填公司名称，其他的以后再补。", "Password protected": "已设密码"});
-TRX.ms.push([/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^Version (\S+) · Check for updates$/,"Versi $1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
-TRX.zh.push([/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^Version (\S+) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
+TRX.ms.push([/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^v(\d\S*) · Check for updates$/,"v$1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
+TRX.zh.push([/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^v(\d\S*) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
 Object.assign(TR.ms,{"This is the company you are using. Eazy Invoice opens your other company first.": "Ini syarikat yang sedang digunakan. Eazy Invoice akan membuka syarikat lain dahulu.", "This is your only company. Eazy Invoice then starts with the set-up screen.": "Ini satu-satunya syarikat anda. Eazy Invoice kemudian bermula dengan skrin persediaan.", "Shortcut added to the desktop": "Pintasan ditambah ke desktop", "On the desktop": "Di desktop", "Reset Eazy Invoice?": "Set semula Eazy Invoice?", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice bermula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies — tiada yang dipadam, dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm": "Taip RESET untuk mengesahkan", "To confirm, type RESET below.": "Untuk mengesahkan, taip RESET di bawah.", "Confirm": "Sahkan", "Reset Eazy Invoice": "Set semula Eazy Invoice", "Reset Eazy Invoice…": "Set semula Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "Mula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies (tiada yang dipadam), dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm.": "Taip RESET untuk mengesahkan.", "Desktop shortcut": "Pintasan desktop", "Add a desktop shortcut": "Tambah pintasan desktop", "Earlier data found on this computer": "Data lama dijumpai di komputer ini", "Bring a company back with all its invoices and customers, or start fresh below.": "Bawa kembali syarikat dengan semua invois dan pelanggannya, atau mula baharu di bawah.", "Bring back": "Bawa kembali", "Shortcut on the desktop": "Pintasan di desktop", "Add a shortcut to the desktop": "Tambah pintasan ke desktop", "Data can only be brought back into a new, empty company.": "Data hanya boleh dibawa kembali ke syarikat baharu yang kosong.", "That data was not found.": "Data itu tidak dijumpai.", "Desktop shortcuts can be made by the Windows app only.": "Pintasan desktop hanya boleh dibuat oleh aplikasi Windows.", "Could not make the shortcut on the desktop.": "Pintasan tidak dapat dibuat di desktop."});
 Object.assign(TR.zh,{"This is the company you are using. Eazy Invoice opens your other company first.": "这是你正在使用的公司。Eazy Invoice 会先打开你的另一家公司。", "This is your only company. Eazy Invoice then starts with the set-up screen.": "这是你唯一的公司。删除后 Eazy Invoice 会回到初始设置页面。", "Shortcut added to the desktop": "已在桌面添加快捷方式", "On the desktop": "已在桌面", "Reset Eazy Invoice?": "重置 Eazy Invoice？", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice 会像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹——资料不会被删掉，设置页面会询问你要不要导入回来。", "Type RESET to confirm": "输入 RESET 来确认", "To confirm, type RESET below.": "请在下面输入 RESET 来确认。", "Confirm": "确认", "Reset Eazy Invoice": "重置 Eazy Invoice", "Reset Eazy Invoice…": "重置 Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹（资料不会被删掉），设置页面会询问你要不要导入回来。", "Type RESET to confirm.": "请输入 RESET 来确认。", "Desktop shortcut": "桌面快捷方式", "Add a desktop shortcut": "添加桌面快捷方式", "Earlier data found on this computer": "在这台电脑上找到以前的资料", "Bring a company back with all its invoices and customers, or start fresh below.": "可以把公司连同发票和客户一起导入回来，或在下面重新开始。", "Bring back": "导入", "Shortcut on the desktop": "已在桌面添加快捷方式", "Add a shortcut to the desktop": "在桌面添加快捷方式", "Data can only be brought back into a new, empty company.": "资料只能导入到新的空白公司。", "That data was not found.": "找不到这份资料。", "Desktop shortcuts can be made by the Windows app only.": "只有 Windows 版可以建立桌面快捷方式。", "Could not make the shortcut on the desktop.": "无法在桌面建立快捷方式。"});
 TRX.ms.push([/^Welcome back, (.+)$/,"Selamat kembali, $1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} invois · ${b} pelanggan · disimpan ${c}${d?' · Dilindungi kata laluan':''}`]);
 TRX.zh.push([/^Welcome back, (.+)$/,"欢迎回来，$1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} 张发票 · ${b} 位客户 · 保存于 ${c}${d?' · 已设密码':''}`]);
+Object.assign(TR.ms,{"Quotations": "Sebut harga", "Quotation": "Sebut harga", "New quotation": "Sebut harga baharu", "Quotation number": "No. sebut harga", "Valid until": "Sah sehingga", "Valid for": "Sah selama", "90 days": "90 hari", "Deposit, delivery time, what is included, etc.": "Deposit, tempoh penghantaran, apa yang termasuk, dsb.", "Quotation saved": "Sebut harga disimpan", "Quotation created": "Sebut harga dicipta", "From quotation": "Daripada sebut harga", "Waiting for reply": "Menunggu jawapan", "Declined / expired": "Ditolak / tamat tempoh", "Accepted": "Diterima", "Declined": "Ditolak", "Expired": "Tamat tempoh", "Invoiced": "Sudah diinvois", "No quotations yet": "Belum ada sebut harga", "Send your price first. When the customer agrees, turn the quotation into an invoice with one click.": "Hantar harga anda dahulu. Bila pelanggan setuju, tukar sebut harga kepada invois dengan satu klik.", "Convert to invoice": "Tukar kepada invois", "Open invoice": "Buka invois", "Mark as accepted": "Tanda sebagai diterima", "Mark as declined": "Tanda sebagai ditolak", "Delete quotation": "Padam sebut harga", "Customer said yes?": "Pelanggan setuju?", "Click Convert to invoice. The items and prices are copied into a new draft invoice.": "Klik Tukar kepada invois. Item dan harga disalin ke invois draf baharu.", "Quotation total": "Jumlah sebut harga", "Accepted — convert it to an invoice when you are ready.": "Diterima — tukar kepada invois bila anda sudah sedia.", "The customer declined this quotation.": "Pelanggan menolak sebut harga ini.", "This quotation already has an invoice": "Sebut harga ini sudah ada invois", "Invoice created as a draft — check it, then send": "Invois dicipta sebagai draf — semak, kemudian hantar", "Marked as accepted": "Ditanda sebagai diterima", "Marked as declined": "Ditanda sebagai ditolak", "Delete this quotation?": "Padam sebut harga ini?", "Quotation deleted": "Sebut harga dipadam", "Close": "Tutup", "Quotation not found.": "Sebut harga tidak dijumpai.", "Quotation number is required.": "No. sebut harga diperlukan.", "Feedback": "Maklum balas", "Report a problem or suggest an idea": "Laporkan masalah atau cadangkan idea", "Send feedback": "Hantar maklum balas", "Found a problem, or have an idea to make Eazy Invoice better? Tell us. Every message is read.": "Jumpa masalah, atau ada idea untuk jadikan Eazy Invoice lebih baik? Beritahu kami. Setiap mesej dibaca.", "Your message": "Mesej anda", "What happened, or what would you like Eazy Invoice to do?": "Apa yang berlaku, atau apa yang anda mahu Eazy Invoice buat?", "Send with WhatsApp": "Hantar melalui WhatsApp", "Send with E-mail": "Hantar melalui e-mel", "Send with GitHub": "Hantar melalui GitHub", "Chat with us directly.": "Bersembang terus dengan kami.", "Post it on our public page. Needs a free GitHub account.": "Siarkan di halaman awam kami. Perlu akaun GitHub percuma.", "Only your message and the app version are sent — never your invoices or customers.": "Hanya mesej anda dan versi aplikasi dihantar — bukan invois atau pelanggan anda.", "Please write your message first.": "Sila tulis mesej anda dahulu.", "Opening… thank you for your feedback!": "Sedang dibuka… terima kasih atas maklum balas anda!"});
+Object.assign(TR.zh,{"Quotations": "报价单", "Quotation": "报价单", "New quotation": "新建报价单", "Quotation number": "报价单号", "Valid until": "有效期至", "Valid for": "有效期", "90 days": "90 天", "Deposit, delivery time, what is included, etc.": "订金、交货时间、包含哪些内容等", "Quotation saved": "报价单已保存", "Quotation created": "报价单已创建", "From quotation": "来自报价单", "Waiting for reply": "等待回复", "Declined / expired": "已拒绝 / 已过期", "Accepted": "已接受", "Declined": "已拒绝", "Expired": "已过期", "Invoiced": "已开发票", "No quotations yet": "还没有报价单", "Send your price first. When the customer agrees, turn the quotation into an invoice with one click.": "先把价格报给客户。客户同意后，一键把报价单转成发票。", "Convert to invoice": "转成发票", "Open invoice": "打开发票", "Mark as accepted": "标记为已接受", "Mark as declined": "标记为已拒绝", "Delete quotation": "删除报价单", "Customer said yes?": "客户同意了？", "Click Convert to invoice. The items and prices are copied into a new draft invoice.": "点「转成发票」，项目和价格会复制到一张新的草稿发票。", "Quotation total": "报价总额", "Accepted — convert it to an invoice when you are ready.": "已接受——准备好了就转成发票。", "The customer declined this quotation.": "客户拒绝了这张报价单。", "This quotation already has an invoice": "这张报价单已经开过发票", "Invoice created as a draft — check it, then send": "已生成草稿发票——检查一下再发送", "Marked as accepted": "已标记为已接受", "Marked as declined": "已标记为已拒绝", "Delete this quotation?": "删除这张报价单？", "Quotation deleted": "报价单已删除", "Close": "关闭", "Quotation not found.": "找不到这张报价单。", "Quotation number is required.": "请填写报价单号。", "Feedback": "意见反馈", "Report a problem or suggest an idea": "报告问题或提建议", "Send feedback": "意见反馈", "Found a problem, or have an idea to make Eazy Invoice better? Tell us. Every message is read.": "遇到问题，或有让 Eazy Invoice 更好用的点子？告诉我们，每条信息我们都会看。", "Your message": "你的意见", "What happened, or what would you like Eazy Invoice to do?": "发生了什么事，或你希望 Eazy Invoice 能做什么？", "Send with WhatsApp": "用 WhatsApp 发送", "Send with E-mail": "用电邮发送", "Send with GitHub": "用 GitHub 发送", "Chat with us directly.": "直接和我们聊。", "Post it on our public page. Needs a free GitHub account.": "发到我们的公开页面，需要一个免费的 GitHub 账号。", "Only your message and the app version are sent — never your invoices or customers.": "只会发送你写的内容和软件版本，不会发送发票或客户资料。", "Please write your message first.": "请先写下你的意见。", "Opening… thank you for your feedback!": "正在打开……谢谢你的反馈！"});
+TRX.ms.push([/^Turned into invoice (.+)$/,"Sudah ditukar kepada invois $1"],[/^Expired on (.+)$/,"Tamat tempoh pada $1"],[/^Valid until (.+)$/,"Sah sehingga $1"],
+  [/^Send quotation (.+)$/,"Hantar sebut harga $1"],[/^Quotation number (.+) is already used\.$/,"No. sebut harga $1 sudah digunakan."],
+  [/^This customer has (\d+) quotation\(s\)\. Delete those quotations first\.$/,"Pelanggan ini mempunyai $1 sebut harga. Padam sebut harga tersebut dahulu."],
+  [/^(.+) will be permanently deleted\. This cannot be undone\.( Its invoice stays\.)?$/,(m,a,b)=>`${a} akan dipadam secara kekal. Tindakan ini tidak boleh dibatalkan.${b?' Invoisnya kekal.':''}`]);
+TRX.zh.push([/^Turned into invoice (.+)$/,"已转成发票 $1"],[/^Expired on (.+)$/,"已于 $1 过期"],[/^Valid until (.+)$/,"有效期至 $1"],
+  [/^Send quotation (.+)$/,"发送报价单 $1"],[/^Quotation number (.+) is already used\.$/,"报价单号 $1 已被使用。"],
+  [/^This customer has (\d+) quotation\(s\)\. Delete those quotations first\.$/,"这位客户有 $1 张报价单，请先删除这些报价单。"],
+  [/^(.+) will be permanently deleted\. This cannot be undone\.( Its invoice stays\.)?$/,(m,a,b)=>`${a} 将被永久删除，无法恢复。${b?'它的发票会保留。':''}`]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],
