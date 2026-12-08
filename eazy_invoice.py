@@ -1600,7 +1600,7 @@ def api_password(h, q):
 
 
 # Feedback: where "Feedback" in the app sends people. GitHub works for everyone; fill this in to also offer e-mail.
-FEEDBACK_EMAIL = ""     # e.g. "hello@example.com"
+FEEDBACK_EMAIL = "support@eazy.my"
 
 
 def api_feedback(h, q):
@@ -3591,6 +3591,8 @@ h1,h2,h3{margin:0;letter-spacing:-.02em}
 .logo-mark svg{width:100%;height:100%;display:block}
 .logo b{font-size:15.5px;letter-spacing:-.02em;display:block}
 .logo small{color:var(--muted);font-size:11.5px}
+.made-by{color:inherit;text-decoration:none;cursor:pointer}.made-by:hover{text-decoration:underline}
+.logo .made-by:hover{color:var(--accent)}
 .nav a{display:flex;align-items:center;gap:11px;padding:9px 12px;border-radius:10px;color:var(--ink-2);font-weight:500;transition:.15s}
 .nav a:hover{background:var(--line-2)}
 .nav a.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
@@ -4150,7 +4152,7 @@ function renderShell(){
   const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['quotes','quote','Quotations'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
   $('#root').innerHTML=`<div class="app">
   <aside class="side">
-    <div class="logo"><div class="logo-mark">${LOGO}</div><div><b>Eazy Invoice</b><small>🇲🇾 Made for Malaysia</small></div></div>
+    <div class="logo"><div class="logo-mark">${LOGO}</div><div><b>Eazy Invoice</b><small><a href="mailto:support@eazy.my" class="made-by" data-raw title="E-mail support@eazy.my">Made by eazy.my</a></small></div></div>
     <nav class="nav">${nav.map(n=>`<a href="#/${n[0]}" data-nav="${n[0]}">${ic(n[1])}<span>${n[2]}</span></a>`).join('')}
       <div class="sec">Workspace</div><a href="#/settings" data-nav="settings">${ic('gear')}<span>Settings</span></a></nav>
     <div class="side-foot">
@@ -4279,6 +4281,8 @@ async function route(){
 }
 window.addEventListener('hashchange',route);
 document.addEventListener('click',()=>$$('.menu.open').forEach(m=>m.classList.remove('open')));
+document.addEventListener('click',async e=>{const a=e.target.closest('.made-by');if(!a)return;e.preventDefault();
+  try{await api('POST','/api/open-url',{url:'mailto:support@eazy.my?subject='+encodeURIComponent('Eazy Invoice')});toast('Your e-mail app is opening…')}catch(err){fail(err)}});
 
 /* ------------------------------------------------------------------ dashboard */
 async function pgDashboard(){
@@ -5228,7 +5232,7 @@ function renderOnboarding(st){
     $('#root').innerHTML=`<div class="ob"><div class="ob-card">
       <div class="ob-side"><div class="logo" style="padding:0"><div class="logo-mark">${LOGO}</div><div><b style="font-size:17px">Eazy Invoice</b><small style="color:rgba(255,255,255,.75)">Simple invoicing</small></div></div>
         <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
-        <div class="note"><div class="my-badge">🇲🇾 Made for Malaysia</div>RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.</div></div>
+        <div class="note"><div class="my-badge"><a href="mailto:support@eazy.my" class="made-by" data-raw>Made by eazy.my</a></div>RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.</div></div>
       <div class="ob-main"><div class="ob-body" id="obBody">${body}</div>
         <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:adding?`<button class="btn ghost" id="obCancel">${ic('back',15)} Cancel</button>`:'<span></span>'}
           <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
