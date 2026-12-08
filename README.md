@@ -32,7 +32,8 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **Reminders** | Overdue and part-paid invoices get a polite reminder message instead |
 | **Dashboard & reports** | Outstanding, overdue, received, top customers and items, payments by method |
 | **Export** | Invoices, invoice lines, payments and customers to Excel (CSV) |
-| **Safe data** | One SQLite file in your user folder, a daily automatic backup, plus backup and restore |
+| **Several companies** | Switch from the bottom-left corner. Each company has its own invoices, customers, numbering, settings and password |
+| **Safe data** | One SQLite file per company in your user folder, a daily automatic backup, plus backup and restore |
 | **Updates** | Checks GitHub for new versions; installs and restarts by itself (data is backed up first) |
 | **Privacy** | Runs only on your computer. Optional password lock |
 | **Tray** | Closing the window keeps it ready next to the clock; right-click → Quit |
@@ -52,6 +53,8 @@ The app opens in its own window (pywebview + Microsoft Edge WebView2, built into
 keeps it running in the system tray next to the clock; right-click the tray icon and choose **Quit** to close it
 (this can be switched off in Settings). Without pywebview it opens in the browser instead, at `http://127.0.0.1:8765`.
 Your data is saved in `%APPDATA%\EazyInvoice` (Windows) or `~/.eazy-invoice`. Moving or replacing the app never touches it.
+The first company is `eazy_invoice.db` there; companies added later are in `companies\<id>\`. Deleting a company
+(confirm, then type its name, plus its password if it has one) moves its files to `deleted-companies\`; nothing is erased.
 
 Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--browser` (use the browser instead of the window) · `--no-browser` (server only)
 

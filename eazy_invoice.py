@@ -86,7 +86,7 @@ LEGACY_DBS = [
     os.path.join(APP_DIR, "tommy_invoice.db"),  # Tommy Invoice before 1.2 kept data next to the app
 ]
 
-SESSIONS = set()
+SESSIONS = {}  # company id -> unlock tokens (each company has its own password)
 PRINT_TOKENS = {}
 STATE = {"server": None, "port": DEFAULT_PORT, "last_ping": 0.0}
 
@@ -242,8 +242,8 @@ def migrate_legacy_db():
     """Copy data from an older install (Tommy Invoice, or a copy kept next to the app) into the data folder once.
     The data folder is never overwritten once it holds a set-up business. The old file is left untouched
     (a note is written beside it), so going back to the old app version still works."""
-    if CUSTOM_DATA_DIR or (os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[1]):
-        return None
+    if CUSTOM_DATA_DIR or os.path.isfile(COMPANIES_FILE) or (os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[1]):
+        return None  # companies.json exists once more than one company was used: never bring old data back
     for old in LEGACY_DBS:
         if os.path.abspath(old) == os.path.abspath(DB_PATH) or not os.path.isfile(old):
             continue
@@ -271,18 +271,19 @@ def migrate_legacy_db():
     return None
 
 
-def auto_backup(keep=14):
+def auto_backup(keep=14, db_path=None, backup_dir=None):
     """Once per day on start-up, keep a dated copy in backups/ (last `keep` days)."""
-    if not os.path.isfile(DB_PATH) or not db_is_ours(DB_PATH)[1]:
+    db_path, backup_dir = db_path or DB_PATH, backup_dir or BACKUP_DIR
+    if not os.path.isfile(db_path) or not db_is_ours(db_path)[1]:
         return
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    target = os.path.join(BACKUP_DIR, f"auto-{datetime.date.today():%Y-%m-%d}.db")
+    os.makedirs(backup_dir, exist_ok=True)
+    target = os.path.join(backup_dir, f"auto-{datetime.date.today():%Y-%m-%d}.db")
     if not os.path.exists(target):
-        copy_db(DB_PATH, target)
-    autos = sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("auto-") and f.endswith(".db"))
+        copy_db(db_path, target)
+    autos = sorted(f for f in os.listdir(backup_dir) if f.startswith("auto-") and f.endswith(".db"))
     for old in autos[:-keep]:
         try:
-            os.remove(os.path.join(BACKUP_DIR, old))
+            os.remove(os.path.join(backup_dir, old))
         except OSError:
             pass
 
@@ -296,6 +297,19 @@ def put_settings(values):
     with DB() as c:
         for k, v in values.items():
             c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, "" if v is None else str(v)))
+    shared = {k: values[k] for k in APP_WIDE_KEYS if k in values}
+    if shared:  # app preferences (language, tray, updates) are the same in every company
+        for cid in load_registry()["order"]:
+            path = company_paths(cid)[0]
+            if path != DB_PATH:
+                try:
+                    c = sqlite3.connect(path, timeout=10)
+                    with c:
+                        for k, v in shared.items():
+                            c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (k, "" if v is None else str(v)))
+                    c.close()
+                except sqlite3.Error:
+                    pass
 
 
 def password_set():
@@ -319,6 +333,207 @@ def check_password(pw):
     if not s.get("password_hash"):
         return True
     return secrets.compare_digest(hash_pw(pw or "", s["password_salt"]), s["password_hash"])
+
+
+# --------------------------------------------------------------------------- companies
+# One data file per company, so invoices, customers, numbering, settings and passwords never mix.
+# The first company keeps the original place (eazy_invoice.db and backups/ in the data folder), so data from
+# before multi-company support is untouched. Companies added later live in companies/<id>/. Deleting a company
+# moves its folder to deleted-companies/ (nothing is erased). companies.json remembers the order and the open one.
+
+MAIN_DB, MAIN_BACKUPS = DB_PATH, BACKUP_DIR
+COMPANIES_DIR = os.path.join(DATA_DIR, "companies")
+DELETED_DIR = os.path.join(DATA_DIR, "deleted-companies")
+COMPANIES_FILE = os.path.join(DATA_DIR, "companies.json")
+APP_WIDE_KEYS = ("lang", "close_to_tray", "tray_tip_shown", "update_check")
+COMPANY_LOCK = threading.RLock()
+STATE["company"] = "main"
+
+
+def sessions():
+    return SESSIONS.setdefault(STATE["company"], set())
+
+
+def session_cookie(tok):
+    return f"ez_session_{STATE['company']}={tok}; HttpOnly; SameSite=Strict; Path=/"
+
+
+def valid_cid(cid):
+    return cid == "main" or bool(re.fullmatch(r"c[0-9a-f]{8}", str(cid or "")))
+
+
+def company_paths(cid):
+    if cid == "main":
+        return MAIN_DB, MAIN_BACKUPS
+    return os.path.join(COMPANIES_DIR, cid, "eazy_invoice.db"), os.path.join(COMPANIES_DIR, cid, "backups")
+
+
+def load_registry():
+    try:
+        with open(COMPANIES_FILE, encoding="utf-8") as f:
+            r = json.load(f)
+        if not isinstance(r, dict):
+            r = {}
+    except (OSError, ValueError):
+        r = {}
+    main_deleted = bool(r.get("main_deleted"))
+    order = []
+    for cid in r.get("order") or []:
+        if valid_cid(cid) and cid not in order and os.path.isfile(company_paths(cid)[0]) and not (cid == "main" and main_deleted):
+            order.append(cid)
+    if "main" not in order and not main_deleted:
+        order.insert(0, "main")  # the original data file (created on first start)
+    if os.path.isdir(COMPANIES_DIR):  # a company folder that is missing from the list (e.g. copied in by hand)
+        for d in sorted(os.listdir(COMPANIES_DIR)):
+            if valid_cid(d) and d != "main" and d not in order and os.path.isfile(company_paths(d)[0]):
+                order.append(d)
+    if not order:
+        order, main_deleted = ["main"], False
+    active = r.get("active") if r.get("active") in order else order[0]
+    return {"order": order, "active": active, "main_deleted": main_deleted}
+
+
+def save_registry(reg):
+    tmp = COMPANIES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(reg, f, indent=2)
+    os.replace(tmp, COMPANIES_FILE)
+
+
+def use_company(cid):
+    """Point the app at company `cid` (creates / upgrades its data file)."""
+    global DB_PATH, BACKUP_DIR
+    with COMPANY_LOCK:
+        db_path, backup_dir = company_paths(cid)
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        DB_PATH, BACKUP_DIR = db_path, backup_dir
+        STATE["company"] = cid
+        init_db()
+
+
+def company_info(cid):
+    """Name, logo, currency and state of one company, read straight from its data file."""
+    path = company_paths(cid)[0]
+    out = {"id": cid, "name": "", "logo": "", "currency": "", "onboarded": False, "has_password": False,
+           "active": cid == STATE["company"]}
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            s = {k: v for k, v in c.execute("SELECT key,value FROM settings WHERE key IN "
+                                             "('company_name','logo','currency','onboarded','password_hash')")}
+            out.update(name=s.get("company_name") or "", logo=s.get("logo") or "", currency=s.get("currency") or "",
+                       onboarded=s.get("onboarded") == "1", has_password=bool(s.get("password_hash")))
+            if out["active"] or not out["onboarded"]:
+                out["empty"] = not c.execute("SELECT 1 FROM invoices UNION ALL SELECT 1 FROM customers LIMIT 1").fetchone()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def drop_unfinished_company(cid):
+    """A company added but never set up (and holding nothing) is removed when you leave it."""
+    if cid == "main" or not valid_cid(cid):
+        return
+    info = company_info(cid)
+    if info["onboarded"] or not info.get("empty", False):
+        return
+    shutil.rmtree(os.path.join(COMPANIES_DIR, cid), ignore_errors=True)
+    reg = load_registry()
+    if cid in reg["order"]:
+        reg["order"].remove(cid)
+        save_registry(reg)
+
+
+def api_companies_list(h, q):
+    reg = load_registry()
+    return {"active": STATE["company"], "companies": [company_info(cid) for cid in reg["order"]]}
+
+
+def switch_to(cid):
+    with COMPANY_LOCK:
+        reg = load_registry()
+        if cid not in reg["order"]:
+            raise ApiError("That company was not found.", 404)
+        prev = STATE["company"]
+        reg["active"] = cid
+        save_registry(reg)
+        use_company(cid)
+        if prev != cid:
+            drop_unfinished_company(prev)
+
+
+def api_company_switch(h, q):
+    switch_to(str(h.body().get("id") or ""))
+    return {"ok": True, "active": STATE["company"]}
+
+
+def api_company_create(h, q):
+    """Add an empty company and open it: the app then shows the set-up screen for it."""
+    with COMPANY_LOCK:
+        shared = {k: v for k, v in get_settings().items() if k in APP_WIDE_KEYS}
+        reg = load_registry()
+        cid = "c" + secrets.token_hex(4)
+        while os.path.exists(os.path.join(COMPANIES_DIR, cid)):
+            cid = "c" + secrets.token_hex(4)
+        os.makedirs(os.path.join(COMPANIES_DIR, cid), exist_ok=True)
+        prev = STATE["company"]
+        use_company(cid)
+        put_settings(shared)
+        reg["order"].append(cid)
+        reg["active"] = cid
+        save_registry(reg)
+        drop_unfinished_company(prev)
+    return {"ok": True, "id": cid, "previous": prev}
+
+
+def api_company_delete(h, q, cid):
+    """Two checks from the screen (confirm, then type the company name) plus its password if it has one.
+    The data is moved to deleted-companies/, not erased."""
+    b = h.body()
+    with COMPANY_LOCK:
+        reg = load_registry()
+        if cid not in reg["order"]:
+            raise ApiError("That company was not found.", 404)
+        if cid == STATE["company"]:
+            raise ApiError("Open another company first. The company you are using cannot be deleted.")
+        if len(reg["order"]) < 2:
+            raise ApiError("This is your only company.")
+        db_path, backup_dir = company_paths(cid)
+        info = company_info(cid)
+        name = info["name"].strip()
+        if info["onboarded"] and str(b.get("name") or "").strip() != name:
+            raise ApiError("The company name does not match. Type it exactly as shown.")
+        if info["has_password"]:
+            c = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                s = dict(c.execute("SELECT key,value FROM settings WHERE key IN ('password_hash','password_salt')").fetchall())
+            finally:
+                c.close()
+            time.sleep(0.4)
+            if not secrets.compare_digest(hash_pw(str(b.get("password") or ""), s.get("password_salt") or "00"), s.get("password_hash") or ""):
+                raise ApiError("Wrong password for that company.", 400)
+        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "", name).strip(" .")[:60] or cid
+        dest = os.path.join(DELETED_DIR, f"{safe} {datetime.datetime.now():%Y-%m-%d %H%M%S}")
+        os.makedirs(DELETED_DIR, exist_ok=True)
+        try:
+            if cid == "main":  # the original files sit directly in the data folder
+                os.makedirs(dest)
+                for f in (db_path, db_path + "-journal", db_path + "-wal", db_path + "-shm"):
+                    if os.path.exists(f):
+                        shutil.move(f, os.path.join(dest, os.path.basename(f)))
+                if os.path.isdir(backup_dir):
+                    shutil.move(backup_dir, os.path.join(dest, "backups"))
+                reg["main_deleted"] = True
+            else:
+                shutil.move(os.path.dirname(db_path), dest)
+        except OSError as e:
+            raise ApiError(f"Could not move the company's files ({e.__class__.__name__}). Close any program using them and try again.")
+        reg["order"].remove(cid)
+        save_registry(reg)
+        SESSIONS.pop(cid, None)
+    return {"ok": True, "moved_to": dest}
 
 
 # --------------------------------------------------------------------------- helpers
@@ -809,12 +1024,12 @@ def api_password(h, q):
     if new and len(new) < 4:
         raise ApiError("Use at least 4 characters.")
     set_password(new)
-    SESSIONS.clear()
+    sessions().clear()
     headers = {}
     if new:
         tok = secrets.token_urlsafe(32)
-        SESSIONS.add(tok)
-        headers["Set-Cookie"] = f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"
+        sessions().add(tok)
+        headers["Set-Cookie"] = session_cookie(tok)
     h.send_json({"ok": True, "has_password": bool(new)}, headers=headers)
 
 
@@ -1418,9 +1633,11 @@ def api_update_install(h, q):
     if h_.hexdigest().lower() != m["sha256"].lower() or not is_exe:
         _rm(tmp)
         raise ApiError("The downloaded file failed the safety check (checksum mismatch). Update cancelled.")
-    if os.path.isfile(DB_PATH) and db_is_ours(DB_PATH)[0]:  # safety copy of the data first
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        copy_db(DB_PATH, os.path.join(BACKUP_DIR, f"before-update-{APP_VERSION}-{datetime.datetime.now():%Y%m%d-%H%M%S}.db"))
+    for cid in load_registry()["order"]:  # safety copy of every company's data first
+        db_path, backup_dir = company_paths(cid)
+        if os.path.isfile(db_path) and db_is_ours(db_path)[0]:
+            os.makedirs(backup_dir, exist_ok=True)
+            copy_db(db_path, os.path.join(backup_dir, f"before-update-{APP_VERSION}-{datetime.datetime.now():%Y%m%d-%H%M%S}.db"))
     _rm(old)
     os.replace(exe, old)  # Windows lets a running .exe be renamed (not deleted)
     try:
@@ -1437,7 +1654,11 @@ def api_update_install(h, q):
         srv.server_close()
         flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
         stop_tray()
-        subprocess.Popen([exe, "--port", str(STATE["port"]), "--after-update"], close_fds=True, creationflags=flags)
+        # The new copy must unpack into its own temp folder. Without this it inherits PyInstaller's variables, reuses
+        # this copy's folder, and Windows then shows "Failed to remove temporary directory" when this copy exits.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("_PYI_", "_MEI"))}
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        subprocess.Popen([exe, "--port", str(STATE["port"]), "--after-update"], close_fds=True, creationflags=flags, env=env)
         os._exit(0)
     threading.Thread(target=restart, daemon=True).start()
 
@@ -1516,6 +1737,8 @@ ROUTES = [
     ("GET", r"/api/update/check", api_update_check),
     ("POST", r"/api/update/install", api_update_install),
     ("POST", r"/api/guide", api_guide),
+    ("POST", r"/api/companies", api_company_create),
+    ("POST", r"/api/companies/(main|c[0-9a-f]{8})/delete", api_company_delete),
 ]
 
 
@@ -2160,12 +2383,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def session(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "ez_session":
+            if k == f"ez_session_{STATE['company']}":
                 return v
         return None
 
     def authed(self):
-        return not password_set() or self.session() in SESSIONS
+        return not password_set() or self.session() in sessions()
 
     def do_GET(self):
         self.dispatch("GET")
@@ -2200,7 +2423,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/status":
                 s = get_settings()
                 return self.send_json({"onboarded": s.get("onboarded") == "1",
-                                       "locked": bool(s.get("password_hash")) and self.session() not in SESSIONS,
+                                       "locked": bool(s.get("password_hash")) and self.session() not in sessions(),
+                                       "company": STATE["company"], "companies": len(load_registry()["order"]),
                                        "company_name": s.get("company_name"), "logo": s.get("logo"),
                                        "accent": s.get("accent"), "version": APP_VERSION, "lang": s.get("lang") or "en",
                                        "migrated": bool(STATE.pop("migrated_from", None)),
@@ -2216,8 +2440,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if b.get("password"):
                     set_password(b["password"])
                     tok = secrets.token_urlsafe(32)
-                    SESSIONS.add(tok)
-                    headers["Set-Cookie"] = f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"
+                    sessions().add(tok)
+                    headers["Set-Cookie"] = session_cookie(tok)
                 put_settings({"onboarded": "1"})
                 return self.send_json({"ok": True}, headers=headers)
             if path == "/api/login" and method == "POST":
@@ -2225,11 +2449,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not check_password(self.body().get("password") or ""):
                     raise ApiError("Wrong password. Please try again.", 401)
                 tok = secrets.token_urlsafe(32)
-                SESSIONS.add(tok)
-                return self.send_json({"ok": True}, headers={"Set-Cookie": f"ez_session={tok}; HttpOnly; SameSite=Strict; Path=/"})
+                sessions().add(tok)
+                return self.send_json({"ok": True}, headers={"Set-Cookie": session_cookie(tok)})
             if path == "/api/logout" and method == "POST":
-                SESSIONS.discard(self.session())
-                return self.send_json({"ok": True}, headers={"Set-Cookie": "ez_session=; Max-Age=0; Path=/"})
+                sessions().discard(self.session())
+                return self.send_json({"ok": True}, headers={"Set-Cookie": f"ez_session_{STATE['company']}=; Max-Age=0; Path=/"})
+            # Company list and switching work on the lock screen too: the company you switch to keeps its own lock.
+            if path == "/api/companies" and method == "GET":
+                return self.send_json(api_companies_list(self, q))
+            if path == "/api/companies/switch" and method == "POST":
+                return self.send_json(api_company_switch(self, q))
             m = re.fullmatch(r"/doc/invoice/(\d+)", path)
             if m and method == "GET":
                 pt = q.get("pt", [None])[0]
@@ -2455,10 +2684,11 @@ def smoke_test(win, out):
                    lang_switch=bool(win.evaluate_js("!!document.querySelector('[data-lang=zh]')")),
                    status=json.loads(urllib.request.urlopen(f"http://127.0.0.1:{STATE['port']}/api/status", timeout=5).read()))
         res["pdfs"] = smoke_pdfs()
+        res["companies"] = smoke_companies()
         res["tray"] = bool(STATE.get("tray_ok"))
         if res["tray"]:  # the close button must hide the window, not quit
             res["close_hides"] = on_window_closing() is False and STATE.get("window") is not None
-        res["ok"] = (res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values())
+        res["ok"] = (res["page"] and res["bridge"] and res["status"].get("version") == APP_VERSION and all(res["pdfs"].values()) and all(res["companies"].values())
                      and res["tray"] == res.get("close_hides", False))
     except Exception as e:  # noqa
         res["error"] = repr(e)
@@ -2500,6 +2730,31 @@ def smoke_pdfs():
             data = call("GET", path, raw=True)
             out[f"{kind}_{lang}"] = data[:5] == b"%PDF-" and len(data) > 2000
     call("PUT", "/api/settings", {"doc_lang": "en"})
+    return out
+
+
+def smoke_companies():
+    """Build check: add a second company, keep its data apart, switch back, then delete it (name typed)."""
+    base = f"http://127.0.0.1:{STATE['port']}"
+
+    def call(method, path, body=None):
+        req = urllib.request.Request(base + path, method=method, data=None if body is None else json.dumps(body).encode(),
+                                     headers={"X-Eazy": "1", "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return {"http_error": e.code}
+
+    first = STATE["company"]
+    new = call("POST", "/api/companies")
+    out = {"created": bool(new.get("ok"))}
+    call("POST", "/api/onboard", {"company_name": "Syarikat Kedua"})
+    out["separate_data"] = call("GET", "/api/customers") == []
+    out["switched_back"] = call("POST", "/api/companies/switch", {"id": first}).get("active") == first
+    out["wrong_name_refused"] = "http_error" in call("POST", f"/api/companies/{new.get('id')}/delete", {"name": "x"})
+    out["deleted"] = bool(call("POST", f"/api/companies/{new.get('id')}/delete", {"name": "Syarikat Kedua"}).get("ok"))
+    out["one_left"] = len(call("GET", "/api/companies").get("companies", [])) == 1
     return out
 
 
@@ -2549,11 +2804,12 @@ def main():
         STATE["migrated_from"] = migrate_legacy_db()
     except Exception:  # noqa - never block start-up; the old file stays where it was
         traceback.print_exc()
-    init_db()
-    try:
-        auto_backup()
-    except Exception:  # noqa
-        traceback.print_exc()
+    use_company(load_registry()["active"])
+    for cid in load_registry()["order"]:  # daily safety copy of every company
+        try:
+            auto_backup(14, *company_paths(cid))
+        except Exception:  # noqa
+            traceback.print_exc()
     after_update = "--after-update" in sys.argv
     if after_update:
         STATE["just_updated"] = True
@@ -2635,6 +2891,26 @@ h1,h2,h3{margin:0;letter-spacing:-.02em}
 .biz .nm{font-weight:600;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .biz .sub{font-size:11.5px;color:var(--muted)}
 .side-actions{display:flex;gap:6px;padding:8px 6px 0}
+button.biz{width:100%;border:0;background:transparent;cursor:pointer;text-align:left;color:inherit;font:inherit}
+button.biz:hover{background:var(--line-2)}
+button.biz>svg{color:var(--faint);flex-shrink:0}
+.menu.co-menu{left:0;right:auto;top:auto;bottom:calc(100% + 6px);width:100%;min-width:240px;max-height:60vh;overflow:auto}
+.co-menu .co-h{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600;padding:6px 11px 4px}
+.co-menu button .av,.co-row .av,.lock-cos .av{width:28px;height:28px;border-radius:8px;background:var(--line-2);display:grid;place-items:center;font-weight:700;font-size:11px;color:var(--muted);overflow:hidden;flex-shrink:0}
+.co-menu button .av img,.co-row .av img,.lock-cos .av img{width:100%;height:100%;object-fit:contain;background:#fff}
+.co-menu button.on{background:var(--accent-soft)}
+.co-menu button>svg:last-child{margin-left:auto;color:var(--accent)}
+.co-n{display:flex;flex-direction:column;min-width:0;flex:1}
+.co-n b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.co-n small{color:var(--muted);font-size:11.5px;display:flex;align-items:center;gap:3px}
+.co-row{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--line-2)}
+.co-row:last-of-type{border-bottom:0}
+.co-row .av{width:36px;height:36px;border-radius:10px;font-size:13px}
+.ver-link{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin-top:6px;border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:500;padding:7px;border-radius:8px;cursor:pointer}
+.ver-link:hover{background:var(--line-2);color:var(--accent)}
+.lock-cos{margin-top:22px;padding-top:16px;border-top:1px solid var(--line-2);display:flex;flex-direction:column;gap:6px;align-items:stretch}
+.lock-cos>span{font-size:12px;color:var(--muted)}
+.lock-cos .btn{justify-content:flex-start;gap:10px}
 .side-actions button{flex:1}
 
 .main{min-width:0}
@@ -2963,6 +3239,8 @@ const ICONS={
  box:'<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
  gear:'<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
  plus:'<path d="M12 5v14M5 12h14"/>',
+ updown:'<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>',
+ org:'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M9 7h1M14 7h1M9 11h1M14 11h1M9 15h1M14 15h1M10 21v-3h4v3"/>',
  search:'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
  trash:'<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
  edit:'<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
@@ -3125,7 +3403,7 @@ async function boot(){
     const st=await fetch('/api/status').then(r=>r.json());
     applyAccent(st.accent);
     if(st.onboarded)setLang(st.lang);
-    if(!st.onboarded) return renderOnboarding();
+    if(!st.onboarded) return renderOnboarding(st);
     if(st.locked) return renderLock(st);
     S=await api('GET','/api/settings');applyAccent();
     renderShell();route();
@@ -3142,16 +3420,20 @@ function renderShell(){
     <nav class="nav">${nav.map(n=>`<a href="#/${n[0]}" data-nav="${n[0]}">${ic(n[1])}<span>${n[2]}</span></a>`).join('')}
       <div class="sec">Workspace</div><a href="#/settings" data-nav="settings">${ic('gear')}<span>Settings</span></a></nav>
     <div class="side-foot">
-      <a class="biz" href="#/settings">${S.logo?`<div class="av"><img src="${esc(S.logo)}"></div>`:`<div class="av">${esc(initials(S.company_name))}</div>`}
-        <div style="min-width:0"><div class="nm">${esc(S.company_name||'My business')}</div><div class="sub">${esc(S.currency)} · ${esc(S.currency_symbol)}</div></div></a>
+      <div class="menu-wrap"><button class="biz" id="bizBtn" title="Switch company">${coAvatar(S)}
+        <div style="min-width:0;flex:1"><div class="nm" data-raw>${esc(S.company_name||'My business')}</div><div class="sub">${esc(S.currency)} · ${esc(S.currency_symbol)}</div></div>${ic('updown',15)}</button>
+        <div class="menu co-menu" id="coMenu"></div></div>
       <div class="side-actions">
         ${S.has_password?`<button class="btn sm ghost" id="lockBtn" title="Lock">${ic('lock',15)} Lock</button>`:''}
         <button class="btn sm ghost" id="quitBtn" title="Quit">${ic('power',15)} Quit</button>
       </div>
+      <button class="ver-link" id="verBtn">${ic('refresh',13)}<span>Version ${esc(S.version)} · Check for updates</span></button>
     </div>
   </aside>
   <main class="main" id="main"></main></div>`;
   showUpdBadge();
+  $('#bizBtn').onclick=e=>{e.stopPropagation();openCoMenu()};
+  $('#verBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
   const lb=$('#lockBtn');if(lb)lb.onclick=async()=>{await api('POST','/api/logout');renderLock()};
   $('#quitBtn').onclick=async()=>{
     if(!await confirmBox('Quit Eazy Invoice?','The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.','Quit',false))return;
@@ -3160,6 +3442,57 @@ function renderShell(){
     $('#root').innerHTML=`<div class="lock"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>See you next time</h2><p>Eazy Invoice has stopped. You can close this window.</p></div></div>`;
     setTimeout(()=>window.close(),600);
   };
+}
+/* ------------------------------------------------------------------ companies */
+// Each company is its own data file (own invoices, customers, numbering, settings, password).
+const coAvatar=c=>{const logo=c.logo,name=c.company_name??c.name;return logo?`<div class="av"><img src="${esc(logo)}"></div>`:`<div class="av">${esc(initials(name))}</div>`};
+async function openCoMenu(){
+  const m=$('#coMenu');if(m.classList.contains('open')){m.classList.remove('open');return}
+  let d;try{d=await api('GET','/api/companies')}catch(e){return fail(e)}
+  m.innerHTML=`<div class="co-h">Your companies</div>${d.companies.filter(c=>c.onboarded||c.active).map(c=>`<button data-co="${c.id}" class="${c.active?'on':''}">${coAvatar(c)}
+      <span class="co-n"><b data-raw>${esc(c.name||'New company')}</b><small>${esc(c.currency||'')}${c.has_password?' · '+ic('lock',11):''}</small></span>${c.active?ic('check',15):''}</button>`).join('')}
+    <hr><button data-add>${ic('plus',15)} Add a company</button><button data-manage>${ic('gear',15)} Manage companies</button>`;
+  m.classList.add('open');
+  $$('[data-co]',m).forEach(b=>b.onclick=()=>{m.classList.remove('open');if(!b.classList.contains('on'))switchCompany(b.dataset.co)});
+  $('[data-add]',m).onclick=()=>{m.classList.remove('open');addCompany()};
+  $('[data-manage]',m).onclick=()=>{m.classList.remove('open');location.hash='#/settings?sec=cos'};
+}
+async function switchCompany(id){
+  try{await api('POST','/api/companies/switch',{id})}catch(e){return fail(e)}
+  updPopped=updInfo?updInfo.latest:'';  // already offered in this run
+  location.hash='#/dashboard';await boot();
+  if($('#main')&&S&&S.company_name)toast(`Switched to ${S.company_name}`);  // not on the lock screen
+}
+async function addCompany(){
+  try{const r=await api('POST','/api/companies');sessionStorage.setItem('ezPrevCo',r.previous)}catch(e){return fail(e)}
+  location.hash='#/dashboard';boot();
+}
+async function deleteCompany(c){
+  if(!await confirmBox('Delete this company?',`<b data-raw>${esc(c.name)}</b><br>All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.`,'Continue'))return;
+  const el=modal({title:'Type the company name to delete',ok:`${ic('trash',15)} Delete company`,danger:true,body:`
+    <p style="margin-top:0">To confirm, type the company name below:<br><b data-raw class="co-name-show">${esc(c.name)}</b></p>
+    ${field('Company name','name','',{attrs:'autocomplete="off" spellcheck="false"'})}
+    ${c.has_password?field("That company's password",'password','',{type:'password',hint:'This company is protected by a password.'}):''}`,
+    onOk:async el=>{const f=formData(el);
+      if((f.name||'').trim()!==c.name.trim())throw new Error('The company name does not match. Type it exactly as shown.');
+      await api('POST',`/api/companies/${c.id}/delete`,{name:f.name,password:f.password||''});
+      toast(`${c.name} deleted`);route()}});
+  const ok=$('[data-ok]',el),inp=$('[name=name]',el);ok.disabled=true;
+  inp.oninput=()=>{ok.disabled=inp.value.trim()!==c.name.trim()};
+}
+async function companiesCard(){
+  const box=$('#coList');if(!box)return;
+  let d;try{d=await api('GET','/api/companies')}catch(e){return}
+  const list=d.companies.filter(c=>c.onboarded||c.active);
+  box.innerHTML=list.map(c=>`<div class="co-row">${coAvatar(c)}<div class="co-n"><b data-raw>${esc(c.name||'New company')}</b><small>${esc(c.currency||'')}${c.has_password?' · Password protected':''}</small></div>
+    ${c.active?'<span class="chip s-paid">Open now</span>':`<button class="btn sm" data-open="${c.id}">Open</button><button class="icon-btn del" data-del="${c.id}" title="Delete company">${ic('trash',16)}</button>`}</div>`).join('')
+    +(list.length<2?`<div class="muted" style="font-size:13px;padding-top:4px">Only one company. Add another to switch between them from the bottom-left corner.</div>`:'');
+  $$('[data-open]',box).forEach(b=>b.onclick=()=>switchCompany(b.dataset.open));
+  $$('[data-del]',box).forEach(b=>b.onclick=()=>deleteCompany(list.find(c=>c.id===b.dataset.del)));
+}
+async function checkUpdatesNow(b){
+  b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Checking…';
+  try{const u=await api('GET','/api/update/check?force=1');if(u.available){updInfo=u;showUpdBadge();updateModal(u)}else toast(`You have the latest version (${u.current})`)}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}
 }
 function page(title,actions,body,crumb){
   $('#main').innerHTML=`<div class="top"><div>${crumb?`<div class="crumb">${crumb}</div>`:''}<h1>${title}</h1></div><div class="actions">${actions||''}</div></div><div class="content">${body}</div>`;
@@ -3785,7 +4118,7 @@ async function pgSettings(){
   S=await api('GET','/api/settings');let logo=S.logo;
   const ei=S.einvoice_enabled==='1';
   const sw=(name,on,title,desc)=>`<div class="opt"><div><b>${title}</b><span>${desc}</span></div><label class="switch"><input type="checkbox" name="${name}" ${on?'checked':''}><span></span></label></div>`;
-  page('Settings','',`<div class="set-grid"><nav class="set-nav"><a href="javascript:void 0" data-to="biz">Business profile</a><a href="javascript:void 0" data-to="inv">Invoices &amp; numbering</a><a href="javascript:void 0" data-to="mail">E-mail sending</a><a href="javascript:void 0" data-to="lang">Language</a><a href="javascript:void 0" data-to="look">Appearance</a><a href="javascript:void 0" data-to="sec">Security</a><a href="javascript:void 0" data-to="data">Data &amp; export</a><a href="javascript:void 0" data-to="about">Updates &amp; help</a></nav>
+  page('Settings','',`<div class="set-grid"><nav class="set-nav"><a href="javascript:void 0" data-to="biz">Business profile</a><a href="javascript:void 0" data-to="inv">Invoices &amp; numbering</a><a href="javascript:void 0" data-to="mail">E-mail sending</a><a href="javascript:void 0" data-to="lang">Language</a><a href="javascript:void 0" data-to="look">Appearance</a><a href="javascript:void 0" data-to="cos">Companies</a><a href="javascript:void 0" data-to="sec">Security</a><a href="javascript:void 0" data-to="data">Data &amp; export</a><a href="javascript:void 0" data-to="about">Updates &amp; help</a></nav>
   <div id="setForm">
    <div class="card set-sec" id="biz"><div class="card-h"><div><h3>Business profile</h3><div class="desc">Shown at the top of every invoice, receipt and delivery order.</div></div></div><div class="card-b">
      <div class="f"><label>Logo</label><div class="logo-drop"><div class="prev" id="logoPrev">${logo?`<img src="${esc(logo)}">`:ic('image',22)}</div>
@@ -3829,6 +4162,8 @@ async function pgSettings(){
    <div class="save-row"><button class="btn primary" id="saveSet">${ic('check',16)} Save settings</button></div>
   </div>
    <div></div><div>
+   <div class="card set-sec" id="cos"><div class="card-h"><div><h3>Companies</h3><div class="desc">Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.</div></div>
+     <button class="btn sm" id="coAdd">${ic('plus',14)} Add a company</button></div><div class="card-b"><div id="coList"><span class="spin"></span></div></div></div>
    <div class="card set-sec" id="sec"><div class="card-h"><div><h3>Security</h3><div class="desc">${S.has_password?'A password is required each time you open Eazy Invoice.':'No password — anyone using this computer can open Eazy Invoice.'}</div></div>${S.has_password?'<span class="chip s-paid">Protected</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
      <div style="display:flex;gap:8px;flex-wrap:wrap">${S.has_password?`<button class="btn" id="pwChange">${ic('lock',15)} Change password</button><button class="btn danger" id="pwRemove">Remove password</button>`:`<button class="btn" id="pwSet">${ic('shield',15)} Set a password</button>`}</div>
    </div></div>
@@ -3867,8 +4202,9 @@ async function pgSettings(){
   const sc=$('#smtpClear');if(sc)sc.onclick=async()=>{try{S=await api('PUT','/api/settings',{clear_smtp_pass:true});toast('E-mail password removed');route()}catch(e){fail(e)}};
   const ct=$('[name=close_to_tray]');if(ct)ct.onchange=async e=>{try{S=await api('PUT','/api/settings',{close_to_tray:e.target.checked?'1':'0'});toast(e.target.checked?'Closing the window keeps Eazy Invoice in the tray':'Closing the window quits Eazy Invoice')}catch(err){fail(err)}};
   $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
-  $('#updBtn').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Checking…';
-    try{const u=await api('GET','/api/update/check?force=1');if(u.available)updateModal(u);else toast(`You have the latest version (${u.current})`)}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
+  $('#updBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
+  $('#coAdd').onclick=addCompany;companiesCard();
+  {const qs=new URLSearchParams(location.hash.split('?')[1]||'');const sec=qs.get('sec');if(sec&&document.getElementById(sec))setTimeout(()=>document.getElementById(sec).scrollIntoView({behavior:'smooth'}),80)}
   const gb=$('#guideBack');if(gb)gb.onclick=async()=>{try{await api('POST','/api/guide',{dismissed:false});location.hash='#/dashboard'}catch(e){fail(e)}};
   $$('[data-exp]').forEach(b=>b.onclick=()=>exportCsv(b.dataset.exp));
   const pwModal=(mode)=>modal({title:mode==='set'?'Set a password':mode==='change'?'Change password':'Remove password',ok:mode==='remove'?'Remove password':'Save password',danger:mode==='remove',body:`
@@ -3957,8 +4293,12 @@ function restoreBackup(hasData){
 function renderLock(st){
   $('#root').innerHTML=`<div class="ob"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>Welcome back</h2><p>${esc((st&&st.company_name)||S.company_name||'Eazy Invoice')} is locked.</p>
     <form id="lf" style="display:flex;flex-direction:column;gap:12px"><input class="in" type="password" id="pw" placeholder="Password" autofocus style="height:46px;text-align:center;font-size:15px">
-    <button class="btn primary" style="height:46px">${ic('lock',16)} Unlock</button></form></div></div>`;
+    <button class="btn primary" style="height:46px">${ic('lock',16)} Unlock</button></form>
+    <div id="lockCos"></div></div></div>`;
   setTimeout(()=>$('#pw').focus(),50);
+  api('GET','/api/companies').then(d=>{const others=d.companies.filter(c=>c.onboarded&&!c.active);if(!others.length||!$('#lockCos'))return;
+    $('#lockCos').innerHTML=`<div class="lock-cos"><span>Open another company</span>${others.map(c=>`<button class="btn sm ghost" data-co="${c.id}">${coAvatar(c)}<span data-raw>${esc(c.name)}</span></button>`).join('')}</div>`;
+    $$('#lockCos [data-co]').forEach(b=>b.onclick=()=>switchCompany(b.dataset.co))}).catch(()=>{});
   $('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#lf button');b.disabled=true;
     try{await api('POST','/api/login',{password:$('#pw').value});boot()}catch(err){toast(err.message,'err');$('#pw').select()}finally{b.disabled=false}};
 }
@@ -3966,8 +4306,9 @@ function renderLock(st){
 /* ------------------------------------------------------------------ onboarding */
 // Only the business name is needed to start. Everything else has sensible defaults and is asked for later,
 // at the moment it matters (the "Get started" checklist on the dashboard).
-function renderOnboarding(){
+function renderOnboarding(st){
   const o={company_name:'',logo:'',currency:'MYR',currency_symbol:'RM',lang:LANG};
+  const adding=!!(st&&st.companies>1);  // a company added next to existing ones
   let step=0;
   const preview=()=>`<div class="ob-prev"><div class="pv-top"><div>${o.logo?`<img src="${o.logo}" alt="">`:''}<b>${esc(o.company_name)||'<span class="muted">Your business name</span>'}</b><small>Address · phone · e-mail</small></div>
       <div class="pv-title">INVOICE<small># INV-0001</small></div></div>
@@ -3975,9 +4316,9 @@ function renderOnboarding(){
       <div class="pv-total"><span>Total</span><b>${esc(o.currency_symbol)} 1,250.00</b></div></div>`;
   const draw=()=>{
     const body=step===0?`
-        <div class="lang-pick" data-raw>${LANGS.map(l=>`<button type="button" data-lang="${l[0]}" class="${l[0]===o.lang?'on':''}">${l[1]}</button>`).join('')}</div>
-        <h2>Let's make your first invoice</h2>
-        <p class="lead">Start with your business name. That's all — you can add the rest later, when you need it.</p>
+        ${adding?'':`<div class="lang-pick" data-raw>${LANGS.map(l=>`<button type="button" data-lang="${l[0]}" class="${l[0]===o.lang?'on':''}">${l[1]}</button>`).join('')}</div>`}
+        <h2>${adding?'Add a new company':"Let's make your first invoice"}</h2>
+        <p class="lead">${adding?'It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.':"Start with your business name. That's all — you can add the rest later, when you need it."}</p>
         ${field('Business name','company_name',o.company_name,{req:1,ph:'e.g. Maju Trading',attrs:'autocomplete="organization" id="obName"'})}
         <div class="row c2" style="align-items:start">
           <div class="f"><label>Logo <span class="muted" style="font-weight:400">(optional)</span></label><div class="logo-drop"><div class="prev" id="obPrev">${o.logo?`<img src="${o.logo}">`:ic('image',22)}</div>
@@ -3999,10 +4340,13 @@ function renderOnboarding(){
         <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
         <div class="note"><div class="my-badge">🇲🇾 Made for Malaysia</div>RM, SST, LHDN e-Invoice details, DuitNow and WhatsApp built in. No account, no cloud — your data stays on this computer.</div></div>
       <div class="ob-main"><div class="ob-body" id="obBody">${body}</div>
-        <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:'<span></span>'}
+        <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:adding?`<button class="btn ghost" id="obCancel">${ic('back',15)} Cancel</button>`:'<span></span>'}
           <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
     </div></div>`;
     const rb=$('#obRestore');if(rb)rb.onclick=()=>restoreBackup(false);
+    const cx=$('#obCancel');if(cx)cx.onclick=async()=>{let prev=sessionStorage.getItem('ezPrevCo');
+      try{if(!prev){const d=await api('GET','/api/companies');const c=d.companies.find(c=>c.onboarded&&!c.active);prev=c&&c.id}
+        if(prev)await switchCompany(prev)}catch(e){fail(e)}};
     $$('[data-lang]').forEach(b=>b.onclick=()=>{const v=$('#obName');if(v)o.company_name=v.value;o.lang=b.dataset.lang;setLang(o.lang);draw()});
     const nm=$('#obName');if(nm){setTimeout(()=>nm.focus(),40);nm.oninput=()=>{o.company_name=nm.value;$('.ob-prev').outerHTML=preview()};
       nm.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('#obNext').click()}}}
@@ -5191,6 +5535,10 @@ TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
 [/^All current data will be replaced with$/,"当前所有资料将被替换为"],
 [/^\. Your current data is first saved as a safety copy in the backups folder\.$/,"。当前资料会先在 backups 文件夹保存一份安全备份。"],
 [/^Load your data from$/,"从这个文件载入资料："]);
+Object.assign(TR.ms,{"Switch company": "Tukar syarikat", "Your companies": "Syarikat anda", "New company": "Syarikat baharu", "Add a company": "Tambah syarikat", "Manage companies": "Urus syarikat", "Companies": "Syarikat", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "Setiap syarikat ada invois, pelanggan, penomboran dan tetapan sendiri. Tukar dari sudut kiri bawah.", "Open now": "Sedang dibuka", "Open": "Buka", "Delete company": "Padam syarikat", "Only one company. Add another to switch between them from the bottom-left corner.": "Hanya satu syarikat. Tambah satu lagi untuk bertukar antara syarikat dari sudut kiri bawah.", "Delete this company?": "Padam syarikat ini?", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "Semua invois, pelanggan, item dan tetapannya akan dibuang daripada Eazy Invoice. Satu salinan fail data disimpan dalam folder deleted-companies.", "Type the company name to delete": "Taip nama syarikat untuk memadam", "To confirm, type the company name below:": "Untuk mengesahkan, taip nama syarikat di bawah:", "Company name": "Nama syarikat", "That company's password": "Kata laluan syarikat itu", "This company is protected by a password.": "Syarikat ini dilindungi kata laluan.", "The company name does not match. Type it exactly as shown.": "Nama syarikat tidak sepadan. Taip tepat seperti yang ditunjukkan.", "Wrong password for that company.": "Kata laluan salah untuk syarikat itu.", "Open another company first. The company you are using cannot be deleted.": "Buka syarikat lain dahulu. Syarikat yang sedang digunakan tidak boleh dipadam.", "This is your only company.": "Ini satu-satunya syarikat anda.", "That company was not found.": "Syarikat itu tidak dijumpai.", "Open another company": "Buka syarikat lain", "Add a new company": "Tambah syarikat baharu", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "Ia ada invois, pelanggan, penomboran dan tetapan sendiri. Mulakan dengan namanya — yang lain boleh kemudian.", "Password protected": "Dilindungi kata laluan"});
+Object.assign(TR.zh,{"Switch company": "切换公司", "Your companies": "你的公司", "New company": "新公司", "Add a company": "添加公司", "Manage companies": "管理公司", "Companies": "公司", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "每家公司有自己的发票、客户、编号和设置。在左下角切换。", "Open now": "使用中", "Open": "打开", "Delete company": "删除公司", "Only one company. Add another to switch between them from the bottom-left corner.": "目前只有一家公司。添加另一家后，就能在左下角切换。", "Delete this company?": "删除这家公司？", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "它的所有发票、客户、商品和设置都会从 Eazy Invoice 移除。资料文件会另存一份在 deleted-companies 文件夹里。", "Type the company name to delete": "输入公司名称来删除", "To confirm, type the company name below:": "请在下面输入公司名称来确认：", "Company name": "公司名称", "That company's password": "这家公司的密码", "This company is protected by a password.": "这家公司设了密码。", "The company name does not match. Type it exactly as shown.": "公司名称不一致，请照上面显示的输入。", "Wrong password for that company.": "这家公司的密码不对。", "Open another company first. The company you are using cannot be deleted.": "请先打开另一家公司。正在使用的公司不能删除。", "This is your only company.": "这是你唯一的公司。", "That company was not found.": "找不到这家公司。", "Open another company": "打开另一家公司", "Add a new company": "添加新公司", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "它会有自己的发票、客户、编号和设置。先填公司名称，其他的以后再补。", "Password protected": "已设密码"});
+TRX.ms.push([/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^Version (\S+) · Check for updates$/,"Versi $1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
+TRX.zh.push([/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^Version (\S+) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],
