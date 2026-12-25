@@ -1808,9 +1808,9 @@ def api_reports(h, q):
         if rows:
             ids = [r["id"] for r in rows]
             items = [dict(r) for r in c.execute(
-                f"SELECT description, SUM(qty) AS qty, SUM(amount) AS amount, COUNT(DISTINCT invoice_id) AS invoices "
+                f"SELECT MIN(description) AS description, SUM(qty) AS qty, SUM(amount) AS amount, COUNT(DISTINCT invoice_id) AS invoices "
                 f"FROM invoice_items WHERE invoice_id IN ({','.join('?' * len(ids))}) "
-                f"GROUP BY description COLLATE NOCASE ORDER BY amount DESC LIMIT 8", ids)]
+                f"GROUP BY invoice_items.description COLLATE NOCASE ORDER BY amount DESC LIMIT 8", ids)]
         prev_inv = c.execute("SELECT COALESCE(SUM(total),0) FROM invoices WHERE status NOT IN ('draft','void') "
                              "AND issue_date BETWEEN ? AND ?", (pf, pt)).fetchone()[0]
         prev_rec = c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE date BETWEEN ? AND ?", (pf, pt)).fetchone()[0]

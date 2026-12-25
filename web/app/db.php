@@ -25,14 +25,15 @@ final class Store
         $dsn = str_starts_with($host, '/') ? "mysql:unix_socket=$host" : 'mysql:host=' . strtok($host, ':') . (($p = strtok(':')) ? ";port=$p" : '');
         $pdo = new PDO("$dsn;dbname={$c['name']};charset=utf8mb4", $c['user'], $c['pass'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false, PDO::ATTR_TIMEOUT => 10]);
-        $pdo->exec("SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION', NAMES utf8mb4 COLLATE utf8mb4_unicode_ci");
+        $pdo->exec("SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION', NAMES utf8mb4 COLLATE utf8mb4_bin");
         return $pdo;
     }
 
     public function sql(string $sql): string
     {
         $sql = preg_replace('/\{(\w+)\}/', '`' . $this->prefix . '$1`', $sql);
-        return $this->driver === 'mysql' ? str_replace(' COLLATE NOCASE', '', $sql) : $sql;
+        // MySQL text columns compare exactly, like SQLite (INV-1 is not inv-1); only NOCASE sorting and grouping ignores case
+        return $this->driver === 'mysql' ? str_replace(' COLLATE NOCASE', ' COLLATE utf8mb4_unicode_520_ci', $sql) : $sql;
     }
 
     public function q(string $sql, array $args = []): PDOStatement
@@ -169,7 +170,7 @@ final class Store
                 foreach ($info['fks'] as $fk) {
                     $lines[] = "FOREIGN KEY (`{$fk['col']}`) REFERENCES {{$fk['table']}}(`id`)" . ($fk['cascade'] ? ' ON DELETE CASCADE' : '');
                 }
-                $this->pdo->exec($this->sql("CREATE TABLE {{$t}} (" . implode(', ', $lines) . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'));
+                $this->pdo->exec($this->sql("CREATE TABLE {{$t}} (" . implode(', ', $lines) . ') ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin'));
                 continue;
             }
             foreach ($info['columns'] as $c => $def) {

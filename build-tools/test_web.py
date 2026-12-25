@@ -173,7 +173,11 @@ def scenario(desk, web):
         go("POST", "/api/invoices", doc(f"INV-{i:04}"))
     go("POST", "/api/invoices", doc("INV-0001"))
     go("POST", "/api/invoices", doc("INV-0100", payment_info="Cash only"))
+    go("POST", "/api/invoices", doc("inv-0100"))  # only the capitals differ: another number, also after a backup is restored
     go("GET", "/api/next-number")
+    today = time.strftime("%Y-%m-%d")
+    go("POST", "/api/invoices", doc("CASE-1", issue_date=today, status="sent", items=[{"description": d, "qty": 1, "unit_price": 9 * 10**7 + i} for i, d in enumerate(("tea", "Tea", "TEA", "茶", "🍵", "🍕"))]))
+    go("GET", f"/api/reports?from={today}&to={today}")
     for bad in ({"number": ""}, {"customer_id": 99}, {"items": []}, {"items": [{"description": "", "unit_price": 5}]}, {"issue_date": "2026-02-31"}):
         go("POST", "/api/invoices", {**doc("X1"), **bad})
     go("PUT", "/api/invoices/3", doc("INV-0003", status="sent"))
