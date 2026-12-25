@@ -827,7 +827,7 @@ def next_number(c=None):
     try:
         while True:
             num = f"{prefix}{str(n).zfill(pad)}"
-            if not conn.execute("SELECT 1 FROM invoices WHERE number=?", (num,)).fetchone():
+            if not conn.execute("SELECT 1 FROM invoices WHERE number=? COLLATE NOCASE", (num,)).fetchone():
                 return num
             n += 1
     finally:
@@ -849,9 +849,16 @@ def peek_number(c, kind):
     prefix = st.get(pkey) if st.get(pkey) is not None else DEFAULT_SETTINGS[pkey]
     pad = max(min(to_int(st.get("number_padding"), 4), 10), 1)
     n = max(to_int(st.get(nkey), 1), 1)
-    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=?", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
+    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=? COLLATE NOCASE", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
         n += 1
     return f"{prefix}{str(n).zfill(pad)}"
+
+
+def number_taken(c, table, number, own_id):
+    """INV-1 and inv-1 count as the same number. A document that keeps the number it already has can always be saved
+    (older data may hold two that differ only in capitals)."""
+    return bool(c.execute(f"SELECT 1 FROM {table} WHERE number=? COLLATE NOCASE AND id<>? "
+                          f"AND NOT EXISTS (SELECT 1 FROM {table} me WHERE me.id=? AND me.number=?)", (number, own_id, own_id, number)).fetchone())
 
 
 def bump_series(c, kind, number):
@@ -871,7 +878,7 @@ def take_number(c, kind):
     prefix = st.get(pkey) if st.get(pkey) is not None else DEFAULT_SETTINGS[pkey]
     pad = max(min(to_int(st.get("number_padding"), 4), 10), 1)
     n = max(to_int(st.get(nkey), 1), 1)
-    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=?", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
+    while c.execute(f"SELECT 1 FROM {table} WHERE {col}=? COLLATE NOCASE", (f"{prefix}{str(n).zfill(pad)}",)).fetchone():
         n += 1
     c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)", (nkey, str(n + 1)))
     return f"{prefix}{str(n).zfill(pad)}"
@@ -1142,7 +1149,7 @@ def _save_invoice(h, inv_id=None):
         number = str(b.get("number") or "").strip()
         if not number:
             raise ApiError("Invoice number is required.")
-        if c.execute("SELECT 1 FROM invoices WHERE number=? AND id<>?", (number, inv_id or 0)).fetchone():
+        if number_taken(c, "invoices", number, inv_id or 0):
             raise ApiError(f"Invoice number {number} is already used.")
         issue = valid_date(b.get("issue_date")) or today()
         due = valid_date(b.get("due_date")) or issue
@@ -1289,7 +1296,7 @@ def _save_quote(h, qid=None):
         number = str(b.get("number") or "").strip()
         if not number:
             raise ApiError("Quotation number is required.")
-        if c.execute("SELECT 1 FROM quotes WHERE number=? AND id<>?", (number, qid or 0)).fetchone():
+        if number_taken(c, "quotes", number, qid or 0):
             raise ApiError(f"Quotation number {number} is already used.")
         issue = valid_date(b.get("issue_date")) or today()
         valid = valid_date(b.get("valid_until")) or issue

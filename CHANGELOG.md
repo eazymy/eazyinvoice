@@ -11,18 +11,21 @@ their app language, and English when there is none for it.
 - New: **web version**. Upload it to your own website (cPanel, aaPanel or any hosting with PHP 8.1+), open the page and choose a password. No commands and no database to create. Works on your phone too.
 - The web version keeps its data in SQLite, or in MySQL / MariaDB if you prefer.
 - Backups move both ways between the Windows app and the web version.
+- `INV-1` and `inv-1` now count as the same number, so an invoice or quotation number cannot be used twice by accident.
 
 ### 中文
 
 - 新增**网页版**：上传到自己的网站（cPanel、aaPanel 或任何支持 PHP 8.1 以上的主机），打开网址设一个密码就能用。不用打命令，不用建数据库，手机也能开发票。
 - 网页版默认用 SQLite，也可以选择 MySQL / MariaDB。
 - Windows 版和网页版的备份可以互相恢复。
+- `INV-1` 和 `inv-1` 现在当成同一个号码，发票和报价单不会不小心重复编号。
 
 ### Bahasa Melayu
 
 - Baharu: **versi web**. Muat naik ke laman web anda sendiri (cPanel, aaPanel atau mana-mana hosting dengan PHP 8.1+), buka halaman dan pilih kata laluan. Tiada arahan, tiada pangkalan data perlu dicipta. Boleh digunakan di telefon juga.
 - Versi web menyimpan data dalam SQLite, atau MySQL / MariaDB jika anda mahu.
 - Sandaran boleh dipindahkan antara aplikasi Windows dan versi web.
+- `INV-1` dan `inv-1` kini dikira nombor yang sama, jadi nombor invois atau sebut harga tidak akan berulang secara tidak sengaja.
 
 ## 2.3.2
 

@@ -7,6 +7,7 @@ Usage:  python build-tools/build_web.py && python build-tools/test_web.py
 MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks on MySQL / MariaDB too (uses a random table prefix).
         Several servers: separate them with a space.
 """
+import contextlib
 import csv
 import http.cookiejar
 import io
@@ -16,6 +17,7 @@ import random
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -173,7 +175,12 @@ def scenario(desk, web):
         go("POST", "/api/invoices", doc(f"INV-{i:04}"))
     go("POST", "/api/invoices", doc("INV-0001"))
     go("POST", "/api/invoices", doc("INV-0100", payment_info="Cash only"))
-    go("POST", "/api/invoices", doc("inv-0100"))  # only the capitals differ: another number, also after a backup is restored
+    r = go("POST", "/api/invoices", doc("inv-0100"))  # only the capitals differ: the same number
+    ok("already used" in str(r), f"{web.name}: inv-0100 is refused when INV-0100 exists {r}")
+    r = go("PUT", "/api/invoices/3", doc("inv-0004"))
+    ok("already used" in str(r), f"{web.name}: changing a number to one in use")
+    go("POST", "/api/invoices", doc("inv-0101"))
+    ok(go("GET", "/api/next-number")["number"] == "INV-0102", f"{web.name}: the next number skips inv-0101")
     go("GET", "/api/next-number")
     today = time.strftime("%Y-%m-%d")
     go("POST", "/api/invoices", doc("CASE-1", issue_date=today, status="sent", items=[{"description": d, "qty": 1, "unit_price": 9 * 10**7 + i} for i, d in enumerate(("tea", "Tea", "TEA", "茶", "🍵", "🍕"))]))
@@ -184,6 +191,7 @@ def scenario(desk, web):
     go("PUT", "/api/invoices/999", doc("INV-0999"))
     for i in range(1, 9):
         go("POST", "/api/quotes", doc(f"QT-{i:04}"))
+    ok("already used" in str(go("POST", "/api/quotes", doc("qt-0001"))), f"{web.name}: qt-0001 is refused")
     go("PUT", "/api/quotes/2", doc("QT-0002", status="sent"))
     for i, st in ((3, "accepted"), (4, "declined"), (5, "draft"), (6, "bad")):
         go("POST", f"/api/quotes/{i}/status", {"status": st})
@@ -256,6 +264,17 @@ def scenario(desk, web):
         code, out, _ = c.raw("POST", "/api/restore", data)
         ok(code == 200, f"{web.name}: restore into {c.name}: {out[:300]}")
         ok(not (d := diff(before, snap(c))), f"{web.name}: after restore into {c.name}: {d}")
+    old = os.path.join(tmp, web.name + "-old.db")  # a backup from before this rule can hold INV-0100 and inv-0100
+    with open(old, "wb") as f:
+        f.write(backup)
+    with contextlib.closing(sqlite3.connect(old)) as db, db:
+        db.execute("UPDATE invoices SET number='inv-0100' WHERE number='INV-0003'")
+    for c in both:
+        ok(c.raw("POST", "/api/restore", open(old, "rb").read())[0] == 200, f"{web.name}: restore old data with inv-0100 into {c.name}")
+    ok(go("PUT", "/api/invoices/3", doc("inv-0100", status="sent")).get("number") == "inv-0100", f"{web.name}: it can still be edited")
+    ok("already used" in str(go("PUT", "/api/invoices/3", doc("Inv-0100"))), f"{web.name}: but not given another taken number")
+    for c in both:
+        ok(c.raw("POST", "/api/restore", backup)[0] == 200, f"{web.name}: back to the first backup")
     ok(web.raw("POST", "/api/restore", b"not a database")[0] == 400, "a wrong backup file is refused")
     go("GET", "/api/next-number")
 
