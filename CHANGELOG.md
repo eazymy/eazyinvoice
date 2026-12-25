@@ -6,6 +6,24 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.5.0
+
+- New in the web version: **import from Crater**. Customers, items, invoices, payments and estimates come over with the same numbers and the same totals. Crater is only read, nothing in it changes. (Settings → Data & export, needs Crater 5 or 6)
+- The web version now asks for a username and a password. On a site that is already installed the username is `admin` until you change it in Settings; your password stays the same.
+- New: install or update the web version with one command in your server's terminal.
+
+### 中文
+
+- 网页版新增**从 Crater 导入**：客户、产品、发票、收款和报价单全部搬过来，号码和总额都不变。只读取 Crater，不会改动里面的资料。（设置 → 资料与导出，需要 Crater 第 5 或第 6 版）
+- 网页版登录改成**用户名 + 密码**。已经装好的网站，用户名是 `admin`，密码不变，可以在设置里更改。
+- 新增：在服务器 Terminal 用一条命令就能安装或更新网页版。
+
+### Bahasa Melayu
+
+- Baharu dalam versi web: **import dari Crater**. Pelanggan, item, invois, bayaran dan sebut harga dibawa masuk dengan nombor dan jumlah yang sama. Crater hanya dibaca, tiada apa-apa di dalamnya berubah. (Tetapan → Data & eksport, perlu Crater 5 atau 6)
+- Versi web kini meminta nama pengguna dan kata laluan. Untuk laman yang sudah dipasang, nama pengguna ialah `admin` sehingga anda menukarnya di Tetapan; kata laluan kekal sama.
+- Baharu: pasang atau kemas kini versi web dengan satu arahan di terminal pelayan anda.
+
 ## 2.4.0
 
 - New: **web version**. Upload it to your own website (cPanel, aaPanel or any hosting with PHP 8.1+), open the page and choose a password. No commands and no database to create. Works on your phone too.

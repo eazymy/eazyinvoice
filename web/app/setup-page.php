@@ -47,7 +47,9 @@ form:has([value=mysql]:checked) .my{display:grid}
 <?php if (!is_https() && !in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true)): ?><div class="msg warn"><?= esc($t['http']) ?></div><?php endif ?>
 <form method="post" action="?">
 <input type="hidden" name="lang" value="<?= $lang ?>"><input type="hidden" name="tz" id="tz">
-<input type="text" name="username" value="eazy-invoice" autocomplete="username" hidden>
+<label class="l" for="un"><?= esc($t['un']) ?></label>
+<input class="in" id="un" name="username" value="<?= $v('username', 'admin') ?>" maxlength="60" required autocomplete="username" autocapitalize="off" spellcheck="false">
+<p class="hint" style="margin-bottom:20px"><?= esc($t['un_hint']) ?></p>
 <label class="l" for="pw"><?= esc($t['pw']) ?></label>
 <div class="pw"><input class="in" type="password" id="pw" name="password" minlength="<?= MIN_PASSWORD ?>" required autocomplete="new-password" autofocus><button type="button" id="sh"><?= esc($t['show']) ?></button></div>
 <p class="hint"><?= esc($t['pw_hint']) ?></p>

@@ -7,7 +7,7 @@ if (!is_file(__DIR__ . '/data.php')) {
     exit('This is the source code. Download <b>eazy-invoice-web.zip</b> from <a href="https://github.com/eazymy/eazyinvoice/releases/latest">the latest release</a> and upload that instead.');
 }
 define('EZ', require __DIR__ . '/data.php');
-foreach (['db', 'companies', 'api', 'docs', 'pdf', 'mail', 'update', 'setup'] as $f) {
+foreach (['db', 'companies', 'api', 'docs', 'pdf', 'mail', 'update', 'setup', 'crater'] as $f) {
     require __DIR__ . "/$f.php";
 }
 
@@ -121,8 +121,25 @@ function logged_in(): bool
     return ctype_digit($exp) && (int)$exp > time() && hash_equals(sign("login $exp"), $sig);
 }
 
+/** Before 2.5 there was only a password: those sites log in as admin until the owner picks a name. */
+function username(): string
+{
+    return ($GLOBALS['cfg']['username'] ?? '') ?: 'admin';
+}
+
+function right_username(string $u): bool
+{
+    $u = mb_strtolower(trim($u));  // eazy-invoice: the name that browsers saved with the password before 2.5
+    return $u === mb_strtolower(username()) || ($u === 'eazy-invoice' && empty($GLOBALS['cfg']['username']));
+}
+
+function valid_username(string $u): bool
+{
+    return (bool)preg_match('/^[\p{L}\p{N}._@+-]{1,60}$/Du', $u);
+}
+
 /** Count wrong passwords: 10 per visitor (50 per network address, which can be a proxy) in 15 minutes. */
-function login_attempt(string $password): bool
+function login_attempt(string $password, ?string $username = null): bool
 {
     global $cfg;
     $ip = $_SERVER['REMOTE_ADDR'] ?? '';
@@ -137,7 +154,7 @@ function login_attempt(string $password): bool
                 throw new ApiError('Too many wrong passwords. Please wait 15 minutes and try again.', 429);
             }
         }
-        $ok = password_verify($password, $cfg['password_hash']);
+        $ok = password_verify($password, $cfg['password_hash']) && ($username === null || right_username($username));
         foreach (array_keys($keys) as $k) {
             if ($ok) {
                 unset($log[$k]);
@@ -175,6 +192,9 @@ function public_api(string $path, string $method): bool
     if ($path === '/api/status') {
         $in = logged_in();
         $out = ['onboarded' => true, 'locked' => !$in, 'lang' => $cfg['lang'], 'accent' => '#035e57', 'can_reset' => !$in && can_reset()];
+        if (!$in && ($out['can_reset'] || empty($cfg['username']))) {
+            $out['username'] = username();
+        }
         if ($in) {
             $s = settings();
             try {
@@ -189,8 +209,8 @@ function public_api(string $path, string $method): bool
         }
         send_json($out);
     } elseif ($path === '/api/login' && $method === 'POST') {
-        if (!login_attempt((string)(body()['password'] ?? ''))) {
-            throw new ApiError('Wrong password. Please try again.', 401);
+        if (!login_attempt((string)(body()['password'] ?? ''), str(body(), 'username'))) {
+            throw new ApiError('Wrong username or password. Please try again.', 401);
         }
         log_in();
         send_json(['ok' => true]);
@@ -218,7 +238,7 @@ function api_settings_get(): array
     global $cfg;
     $s = settings();
     return array_map('strval', array_intersect_key($s, array_flip(EZ['public_keys'])))
-        + ['has_password' => true, 'has_smtp_pass' => $s['smtp_pass'] !== '', 'db_path' => '', 'storage' => $cfg['driver'] === 'mysql' ? 'MySQL / MariaDB' : 'SQLite',
+        + ['has_password' => true, 'username' => username(), 'has_smtp_pass' => $s['smtp_pass'] !== '', 'db_path' => '', 'storage' => $cfg['driver'] === 'mysql' ? 'MySQL / MariaDB' : 'SQLite',
             'version' => EZ['version'], 'can_self_update' => true, 'can_shortcut' => false, 'releases_page' => EZ['releases_page'], 'native' => false, 'tray' => false];
 }
 
@@ -264,6 +284,20 @@ function api_password(): array
     return ['ok' => true, 'has_password' => true];
 }
 
+function api_username(): array
+{
+    global $cfg;
+    $u = str(body(), 'username');
+    if (!valid_username($u)) {
+        throw new ApiError('The username can only have letters, numbers and . _ @ + - (no spaces).');
+    }
+    if (!login_attempt((string)(body()['current'] ?? ''))) {
+        throw new ApiError('Current password is incorrect.');
+    }
+    save_config(['username' => $u] + $cfg);
+    return ['ok' => true, 'username' => $u];
+}
+
 function api_feedback(): array
 {
     global $cfg;
@@ -297,7 +331,7 @@ function routes(): array
             return load_quote($q);
         }),
         'GET /api/settings' => 'api_settings_get', 'PUT /api/settings' => 'api_settings_put', 'POST /api/onboard' => 'api_onboard',
-        'POST /api/password' => 'api_password', 'GET /api/next-number' => 'api_next_number', 'GET /api/feedback' => 'api_feedback',
+        'POST /api/password' => 'api_password', 'POST /api/username' => 'api_username', 'GET /api/next-number' => 'api_next_number', 'GET /api/feedback' => 'api_feedback',
         'GET /api/backup' => 'api_backup', 'POST /api/restore' => 'api_restore', 'POST /api/email/test' => 'api_email_test',
         'GET /api/export/(invoices|items|payments|customers)' => 'api_export',
         'GET /api/update/check' => 'api_update_check', 'POST /api/update/install' => 'api_update_install',
@@ -305,6 +339,7 @@ function routes(): array
         'POST /api/companies/(main|c[0-9a-f]{8})/delete' => 'api_company_delete', 'POST /api/reset' => 'api_reset',
         'GET /api/found-data' => fn() => ['found' => array_map(fn($x) => array_diff_key($x, ['t' => 1]), found_data())],
         'POST /api/found-data/import' => 'api_found_import',
+        'POST /api/crater/check' => 'api_crater_check', 'POST /api/crater/import' => 'api_crater_import',
     ];
     foreach (['invoice' => 'invoices/(\d+)|pdf', 'do' => 'invoices/(\d+)|do', 'receipt' => 'payments/(\d+)|receipt', 'quote' => 'quotes/(\d+)|pdf',
         'statement' => 'customers/(\d+)|statement'] as $kind => $p) {

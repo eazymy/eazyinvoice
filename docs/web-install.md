@@ -15,7 +15,7 @@ First download [eazy-invoice-web.zip](https://github.com/eazymy/eazyinvoice/rele
 curl -fsSL https://raw.githubusercontent.com/eazymy/eazyinvoice/main/install-web.sh | bash -s -- /www/wwwroot/your-domain
 ```
 
-3. Open your domain, choose a password, fill in your business details. Done.
+3. Open your domain, choose a username and password, fill in your business details. Done.
 
 Running the same command again updates the program; your data is not touched. If the folder holds another website, it stops and changes nothing.
 
@@ -26,7 +26,7 @@ No terminal? Upload it like this:
 1. Open **File Manager** and go to `public_html` (or the folder of your subdomain).
 2. Click **Upload**, choose the zip, go back to the folder, right-click the zip → **Extract**.
 3. There is now an `eazy-invoice` folder. You can rename it, for example to `invoice`.
-4. Open `https://your-site/invoice/`, choose a password, fill in your business details. Done.
+4. Open `https://your-site/invoice/`, choose a username and password, fill in your business details. Done.
 
 If the page says PHP is too old: cPanel → **MultiPHP Manager** or **Select PHP Version**, choose 8.1 or newer.
 
@@ -36,7 +36,7 @@ If the page says PHP is too old: cPanel → **MultiPHP Manager** or **Select PHP
 2. Click the site's folder, **Upload** the zip, then right-click → **Unzip**.
 3. Open the `eazy-invoice` folder, select everything in it, **Cut**, go back to the site folder and **Paste**. The old `index.html` can be deleted.
 4. Site settings → **SSL**: install a certificate.
-5. Open your domain, choose a password, fill in your business details. Done.
+5. Open your domain, choose a username and password, fill in your business details. Done.
 
 If the page says the folder cannot be written to: select the site folder in the file manager → **Permission**, `755`, owner `www`, include subfolders.
 
@@ -53,12 +53,25 @@ If you installed in a subfolder, use `/subfolder/data/`. It is safe without this
 **Simple (SQLite)** is right for almost everyone; there is nothing to fill in. For MySQL / MariaDB, create an empty database and user in your
 hosting control panel first, then enter the details on the set-up page.
 
+## Moving from Crater
+
+Needs Crater 5 or 6 on the same hosting (or a Crater database that Eazy Invoice can reach).
+
+1. Open the `.env` file in Crater's folder and copy everything in it.
+2. In Eazy Invoice, open **Settings → Data & export → Import from Crater…**, paste it and press **Check**.
+3. Compare the number of invoices and the totals, then press **Import all**.
+
+- Customers, items, invoices, payments and estimates come over with the same numbers and totals, and numbering goes on where Crater stopped.
+- Crater is only read. You can try it first and import again on the day you switch: each import is added as a new company, and you can delete the old one in Settings.
+- Each currency used in Crater becomes its own company, because a company in Eazy Invoice has one currency.
+- Not copied: the logo, expenses and recurring invoice schedules.
+
 ## Later
 
 - **Updates**: "Check for updates" at the bottom left. Your data is backed up first. You can also extract a newer zip over the old files:
   your data is in the `data` folder, which is not in the zip.
 - **Backups**: Settings → Data & export → Download backup, once for each company. The server also keeps a daily copy for the last 14 days.
-- **Forgot your password**: create an empty file `reset-password.txt` in the `data` folder with the file manager, then reload the login page
-  within an hour and set a new password.
+- **Forgot your username or password**: create an empty file `reset-password.txt` in the `data` folder with the file manager, then reload the login page
+  within an hour: it shows your username and lets you set a new password.
 - **Moving from the Windows app**: download a backup there and restore it in the web version's Settings. The other way round works too.
 - **Never delete the `data` folder.** All your invoices are in it.

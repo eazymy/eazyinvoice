@@ -4,7 +4,8 @@ Starts eazy_invoice.py and the built web version (php -S), sends both the same r
 totals, numbering, statuses, reports, messages in three languages, previews, CSV files and backups.
 
 Usage:  python build-tools/build_web.py && python build-tools/test_web.py
-MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks on MySQL / MariaDB too (uses a random table prefix).
+MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks on MySQL / MariaDB too (uses a random table prefix;
+        the tables of a sample Crater are made in the same database: never use a database with a real Crater).
         Several servers: separate them with a space.
 """
 import contextlib
@@ -79,7 +80,7 @@ def ok(cond, what):
 def clean(x):
     """Leave out what is meant to differ (times, passwords, texts about the place of storage)."""
     if isinstance(x, dict):
-        return {k: clean(v) for k, v in x.items() if k not in ("created_at", "updated_at", "sent_at", "can_self_update", "db_path", "has_password", "storage")}
+        return {k: clean(v) for k, v in x.items() if k not in ("created_at", "updated_at", "sent_at", "can_self_update", "db_path", "username", "has_password", "storage")}
     if isinstance(x, list):
         return [clean(v) for v in x]
     return round(x, 9) if isinstance(x, float) else x
@@ -131,8 +132,9 @@ def start_web(name, mysql=None):
         form.update(zip(("host", "name", "user", "pass"), mysql), driver="mysql", prefix=f"t{random.randrange(10**6)}_")
     post = lambda f: c.raw("POST", "", urllib.parse.urlencode(f).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
     c.web = False
+    ok(b"no spaces" in post({**form, "password": PASSWORD, "username": "a b"})[1], f"{name}: username with a space refused")
     ok(b"at least 8" in post(form)[1] and not os.path.exists(c.dir + "/data/config.php"), f"{name}: short password refused")
-    code, page, _ = post({**form, "password": PASSWORD})
+    code, page, _ = post({**form, "password": PASSWORD, "username": "Boss.陈"})
     c.web = True
     ok(code == 200 and b"EZ_WEB=1" in page, f"{name}: set-up page")
     return c
@@ -297,6 +299,68 @@ def scenario(desk, web):
     ok(code == 200 and web("GET", "/api/status")[1]["onboarded"] is False and len(web("GET", "/api/found-data")[1]["found"]) == 2, f"{web.name}: reset {r}")
 
 
+def crater(desk, web, server):
+    """Import a sample Crater database (crater_sample.php) and check every invoice."""
+    host, port = (server[0] + ":3306").split(":")[:2]
+    db, keep = os.environ.get("EAZY_TEST_CRATER", ""), ["keep"]  # a database made by Crater itself
+    if not db:
+        db, keep = server[1], []
+    r = subprocess.run(["php", os.path.join(root, "build-tools", "crater_sample.php"), f"mysql:host={host};port={port};dbname={db}", server[2], server[3], *keep], capture_output=True, text=True)
+    ok(r.stdout.startswith("{"), f"{web.name}: crater sample {r.stdout[:500]} {r.stderr[:500]}")
+    want = json.loads(r.stdout)
+    env = f"APP_KEY=x\nDB_CONNECTION=mysql\nDB_HOST={host}\nDB_PORT={port}\nDB_DATABASE={db}  # comment\r\nDB_USERNAME={server[2]}\nDB_PASSWORD=\"{server[3]}\"\n"
+    web("POST", "/api/companies")
+    for bad in ("", "hello", env.replace(f"DB_USERNAME={server[2]}", "DB_USERNAME=nobody"), env.replace("CONNECTION=mysql", "CONNECTION=sqlite")):
+        code, r = web("POST", "/api/crater/check", {"env": bad})
+        ok(code == 400 and "server" not in r["error"][:30], f"{web.name}: crater, wrong login {code} {r}")
+    code, r = web("POST", "/api/crater/check", {"env": env})
+    ok(code == 200 and [c["name"] for c in r["companies"]] == ["Movus Test", "Movus Test (USD)", "Second Biz"] and r["into_open"], f"{web.name}: crater check {str(r)[:500]}")
+    main_co = r["companies"][0]
+    ok(main_co["next"] == f"INV-{want['next'] - 2:06}" and main_co["customers"] == 5 and main_co["quotes"] == 30 and main_co["products"] == 1, f"{web.name}: crater counts {main_co}")
+    code, r = web("POST", "/api/crater/import", {"env": env})
+    ok(code == 200, f"{web.name}: crater import {str(r)[:500]}")
+    main_id = r["companies"][0]["id"]
+    ok(r["companies"][0]["renamed"] == ["INV-000002-2"] and r["companies"][0]["unlinked"] == 1 and r["companies"][0]["skipped"]["expenses"] == 1, f"{web.name}: crater report")
+    for got, exp in zip(r["companies"], (want["main"], want["usd"], want["second"])):
+        ok(got["same"] and not got["check"] and (got["invoices"], got["total"], got["due"]) == (exp["invoices"], exp["total"], exp["due"]), f"{web.name}: crater totals {str(got)[:600]}")
+        web("POST", "/api/companies/switch", {"id": got["id"]})
+        rows = {i["number"]: i for i in web("GET", "/api/invoices")[1]}
+        wrong = [d for d in exp["docs"] if d["number"] != "INV-000002" and (rows[d["number"]]["total"], rows[d["number"]]["balance"]) != (d["total"], d["due"])
+                 or rows[d["number"]]["status"] != ("draft" if d["state"] == "draft" else "sent")]
+        ok(not wrong, f"{web.name}: crater invoices {wrong[:3]}")
+    web("POST", "/api/companies/switch", {"id": r["companies"][1]["id"]})
+    s = web("GET", "/api/settings")[1]
+    ok((s["currency"], s["currency_symbol"], s["invoice_prefix"], s["number_padding"]) == ("USD", "$", "INV-", "6"), f"{web.name}: crater USD company {s['currency']}")
+    web("POST", "/api/companies/switch", {"id": main_id})
+    s = web("GET", "/api/settings")[1]
+    ok(s["company_address"] == "1, Jalan Ujian\n50000 Kuala Lumpur\nWP\nMalaysia" and s["default_due_days"] == "21" and s["quote_prefix"] == "EST-" and s["next_quote"] == "31", f"{web.name}: crater settings {s}")
+    first = next(i for i in web("GET", "/api/invoices")[1] if i["number"] == "INV-000001")
+    inv = web("GET", f"/api/invoices/{first['id']}")[1]
+    ok(inv["notes"].startswith("Hi 陈记茶室, pay & enjoy A-1\n- one\n- two\nBye") and "PO number: A-1" in inv["notes"] and inv["due_date"] is None
+       and inv["customer"]["address"] == "Shop 5\n123 Town" and inv["payments"][0]["method"] == "Bank Transfer" and inv["payments"][0]["note"] == "Thanks", f"{web.name}: crater notes {inv}")
+    ok(any("9 Orchard Road\n123 Town\nSingapore" in c["notes"] for c in web("GET", "/api/customers")[1]), f"{web.name}: crater shipping address")
+    # opening an old invoice and saving it again keeps its total (at most a rounding cent per line)
+    moved = []
+    for i in list(rows_all := web("GET", "/api/invoices")[1])[:60]:
+        d = web("GET", f"/api/invoices/{i['id']}")[1]
+        n = web("PUT", f"/api/invoices/{i['id']}", d)[1]
+        if abs(n.get("total", -99) - d["total"]) > max(1, len(d["items"])):
+            moved.append((d["number"], d["total"], n))
+    ok(rows_all and not moved, f"{web.name}: crater, saving again {str(moved[:2])[:900]}")
+    # the Windows app opens it too, with the same pages
+    code, backup, _ = web.raw("GET", "/api/backup")
+    ok(desk.raw("POST", "/api/restore", backup)[0] == 200, f"{web.name}: crater data into the desktop app")
+    for path in ("invoices", "quotes", "customers", "dashboard", "reports?from=2023-01-01&to=2026-12-31", f"invoices/{first['id']}"):
+        compare((desk, web), "GET", "/api/" + path)
+    for path in [f"/api/invoices/{i['id']}/pdf" for i in rows_all[:12]] + [f"/api/invoices/{first['id']}/pdf"]:
+        ok(web.raw("GET", path)[1][:5] == b"%PDF-", f"{web.name}: {path}")
+    compare((desk, web), "GET", f"/doc/invoice/{first['id']}")
+    # a second import never touches what is here
+    code, r = web("POST", "/api/crater/import", {"env": env})
+    cos = web("GET", "/api/companies")[1]["companies"]
+    ok(code == 200 and all(c["same"] for c in r["companies"]) and main_id not in [c["id"] for c in r["companies"]] and len(cos) == 6, f"{web.name}: crater twice {str(r)[:300]}")
+
+
 def security(web):
     anon = Client("anon", web.base, True)
     for p in ("/api/dashboard", "/api/settings", "/api/backup", "/doc/invoice/1", "/api/companies", "/api/ping"):
@@ -311,26 +375,41 @@ def security(web):
     for f in ("data/config.php", "app/data.php", "app/main.php", "app/setup.php", "app/setup-page.php", "app/api.php"):
         ok(anon.raw("GET", "/" + f)[1] == b"", f"{f} shows nothing")
     anon.web = True
-    ok(anon("POST", "/api/login", {"password": PASSWORD})[0] == 200 and anon.raw("GET", "/api/ping")[0] == 200, "login")
+    for u in (None, "", "admin", "eazy-invoice"):
+        ok(anon("POST", "/api/login", {"password": PASSWORD, "username": u})[0] == 401, f"wrong username {u}")
+    ok(anon("POST", "/api/login", {"password": PASSWORD, "username": " boss.陈 "})[0] == 200 and anon.raw("GET", "/api/ping")[0] == 200, "login")
+    ok(web("GET", "/api/settings")[1]["username"] == "Boss.陈", "username in settings")
+    ok(web("POST", "/api/username", {"current": "x", "username": "new"})[0] == 400 and web("POST", "/api/username", {"current": PASSWORD, "username": "<b>"})[0] == 400, "username is not changed")
+    ok(web("POST", "/api/username", {"current": PASSWORD, "username": "owner@example.com"})[0] == 200 and Client("c", web.base, True)("POST", "/api/login", {"password": PASSWORD, "username": "Owner@example.com"})[0] == 200, "change username")
+    cfg = os.path.join(web.dir, "data", "config.php")  # a site from before usernames: admin, and what browsers saved then
+    text = open(cfg, encoding="utf-8").read()
+    open(cfg, "w", encoding="utf-8").write(text.replace("'username' => 'owner@example.com',", ""))
+    time.sleep(2.1)  # PHP may keep the old file for 2 seconds
+    old = Client("old", web.base, True)
+    ok(old("GET", "/api/status")[1].get("username") == "admin", "an older site shows that it is admin")
+    for u in ("admin", "eazy-invoice"):
+        ok(old("POST", "/api/login", {"password": PASSWORD, "username": u})[0] == 200, f"an older site logs in as {u}")
+    ok(old("POST", "/api/login", {"password": PASSWORD, "username": "x"})[0] == 401, "but not as someone else")
     ok(web("POST", "/api/password", {"current": "x", "new": "another password"})[0] == 400, "changing needs the current password")
     ok(web("POST", "/api/password", {"current": PASSWORD, "new": "short"})[0] == 400, "short new password")
     ok(web("POST", "/api/password", {"current": PASSWORD, "new": "another password"})[0] == 200 and web.raw("GET", "/api/ping")[0] == 200, "change password")
     ok(anon.raw("GET", "/api/ping")[0] == 401, "other browsers are logged out")
     reset = os.path.join(web.dir, "data", "reset-password.txt")
     open(reset, "w").close()
-    ok(anon("GET", "/api/status")[1]["can_reset"] and anon("POST", "/api/password-reset", {"password": "third password"})[0] == 200 and not os.path.exists(reset), "forgotten password")
+    ok(anon("GET", "/api/status")[1]["can_reset"] and anon("GET", "/api/status")[1]["username"] == "admin" and anon("POST", "/api/password-reset", {"password": "third password"})[0] == 200 and not os.path.exists(reset), "forgotten password")
     ok(web.raw("GET", "/api/ping")[0] == 401, "reset logs the others out")
     anon("POST", "/api/logout")
     ok(anon.raw("GET", "/api/ping")[0] == 401, "log out")
-    codes = [anon("POST", "/api/login", {"password": "no"})[0] for _ in range(12)]
+    codes = [anon("POST", "/api/login", {"password": "no", "username": "admin"})[0] for _ in range(12)]
     ok(codes[:10] == [401] * 10 and codes[10:] == [429] * 2, f"login limit {codes}")
-    ok(anon("POST", "/api/login", {"password": "third password"})[0] == 429, "limit also stops the right password")
+    ok(anon("POST", "/api/login", {"password": "third password", "username": "admin"})[0] == 429, "limit also stops the right password")
 
 
 def main():
     targets = [("sqlite", None)]
     for i, server in enumerate(os.environ.get("EAZY_TEST_MYSQL", "").split()):
         targets.append((f"mysql{i or ''}", server.split("|")))
+    every = targets
     if len(sys.argv) > 1:
         targets = [t for t in targets if t[0] == sys.argv[1]]
     try:
@@ -341,6 +420,8 @@ def main():
                 sql = f'$p = new PDO("mysql:host={mysql[0].replace(":", ";port=")}", "{mysql[2]}", "{mysql[3]}"); echo $p->query("SELECT VERSION()")->fetchColumn();'
                 print(f"{name}: server {subprocess.run(['php', '-r', sql], capture_output=True, text=True).stdout}")
             scenario(desk, web)
+            if server := mysql or next((m for _, m in every if m), None):
+                crater(desk, web, server)
             security(web)
             log = open(os.path.join(tmp, web.base.split(":")[2].split("/")[0] + ".log"), "rb").read().decode("utf-8", "replace")
             noise = [x for x in log.splitlines() if re.search(r"PHP |Eazy Invoice|Warning|Deprecated|Notice", x) and "Development Server" not in x]
