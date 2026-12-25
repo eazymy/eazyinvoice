@@ -9,6 +9,7 @@ Open source (MIT). https://github.com/eazymy/eazyinvoice
   Needs: Python 3.8+ (standard library). PDFs are drawn with fpdf2 (pip install fpdf2 pillow);
          without it, invoices fall back to Microsoft Edge / Chrome in headless mode.
 """
+import contextlib
 import csv
 import datetime
 import hashlib
@@ -36,7 +37,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.5.2"
+APP_VERSION = "2.6.0"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -1996,11 +1997,114 @@ def api_invoice_mark_shared(h, q, iid):
         return load_invoice(c, int(iid))
 
 
+# Settings -> Connect e-mail: the servers to try for each provider (also used by the web version).
+# {domain} is the part after the @. Zoho keeps every account in one region and has other servers for addresses on an own domain.
+MAIL_SERVERS = {
+    "zoho": {"hosts": [f"{h}.zoho.{r}" for r in ("com", "eu", "in", "com.au", "jp", "sa") for h in ("smtppro", "smtp")], "ports": [465, 587]},
+    "gmail": {"hosts": ["smtp.gmail.com"], "ports": [465, 587]},
+    "microsoft": {"hosts": ["smtp.office365.com"], "ports": [587]},
+    "yahoo": {"hosts": ["smtp.mail.yahoo.com"], "ports": [465, 587]},
+    "icloud": {"hosts": ["smtp.mail.me.com"], "ports": [587]},
+    "hostinger": {"hosts": ["smtp.hostinger.com"], "ports": [465, 587]},
+    "titan": {"hosts": ["smtp.titan.email"], "ports": [465, 587]},
+    "own": {"hosts": ["mail.{domain}", "smtp.{domain}", "{domain}"], "ports": [465, 587]},
+}
+
+
 def smtp_ready(s):
     return bool(s.get("smtp_host") and s.get("smtp_user") and s.get("smtp_pass"))
 
 
 EMAIL_RX = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
+
+
+def smtp_connect(host, port, timeout):
+    ctx = ssl.create_default_context()
+    if port == 465:
+        return smtplib.SMTP_SSL(host, port, timeout=timeout, context=ctx)
+    srv = smtplib.SMTP(host, port, timeout=timeout)
+    try:
+        srv.starttls(context=ctx)
+    except Exception:
+        srv.close()
+        raise
+    return srv
+
+
+@contextlib.contextmanager
+def smtp_open(host, port, timeout):
+    srv = smtp_connect(host, port, timeout)
+    try:
+        yield srv
+    finally:
+        with contextlib.suppress(OSError, smtplib.SMTPException):  # an odd goodbye does not undo a sent e-mail
+            srv.quit()
+        srv.close()
+
+
+def find_mail_server(provider, email, password):
+    """Log in at the provider's servers one after the other. Returns (host, port) of the first that accepts the password."""
+    p = MAIL_SERVERS[provider]
+    ports, refused, cert, reached = list(p["ports"]), "", "", False
+    stop = time.time() + 40  # the browser is waiting
+    for host in p["hosts"]:
+        host = host.replace("{domain}", email.split("@")[1].lower())
+        for port in list(ports):
+            if time.time() > stop:
+                break
+            try:
+                with smtp_open(host, port, 8) as srv:
+                    reached = True
+                    ports = [port]  # this port is not blocked: no need to try the other one again
+                    srv.login(email, password)
+                    return host, port
+            except smtplib.SMTPAuthenticationError as e:
+                refused = refused or str(e)
+                break
+            except ssl.SSLCertVerificationError:
+                cert = cert or host
+            except (OSError, smtplib.SMTPException):
+                pass
+        if refused and provider != "zoho":
+            break  # one server per account: more wrong logins could get this address blocked
+        if not reached and provider != "own":
+            break  # nothing gets through to the first server: the others would not answer either
+    if "5.7.139" in refused or "SmtpClientAuthentication" in refused:
+        raise ApiError("Microsoft has sending by password switched off for this mailbox. Ask your Microsoft 365 admin to turn on Authenticated SMTP for it.")
+    if refused and provider in MAIL_HELP_PAGES:
+        raise ApiError("The password was not accepted. Use an app password made for Eazy Invoice, not the password you sign in with.")
+    if refused:
+        raise ApiError("The password was not accepted. Check the e-mail address and the password.")
+    if cert:
+        raise ApiError(f"The security certificate of {cert} does not match its name. Ask your hosting company for the right mail server name and fill it in under Manual settings.")
+    if provider == "own":
+        raise ApiError("No mail server found for this address. Ask your hosting company for the mail server name and fill it in under Manual settings.")
+    raise ApiError("The mail server could not be reached. Sending ports 465 and 587 may be blocked here: ask your hosting or internet company to open them.")
+
+
+def api_email_connect(h, q):
+    """One step: find the server, send a test e-mail to the address itself, then save. Nothing is saved unless it works."""
+    b = h.body()
+    s = get_settings()
+    provider, email = str(b.get("provider") or ""), str(b.get("email") or "").strip()
+    if provider not in MAIL_SERVERS:
+        raise ApiError("Choose your e-mail provider.")
+    if not EMAIL_RX.match(email):
+        raise ApiError("Enter a valid e-mail address.")
+    if provider == "microsoft" and re.search(r"@(outlook|hotmail|live|msn)\.", email, re.I):
+        raise ApiError("Microsoft no longer lets apps send from personal Outlook and Hotmail addresses with a password. Use another address, such as Gmail or Zoho.")
+    password = str(b.get("password") or "")
+    if provider in MAIL_HELP_PAGES:
+        password = re.sub(r"\s+", "", password)  # app passwords are shown in groups with spaces
+    if not password and email.lower() == str(s.get("smtp_user", "")).lower():
+        password = s.get("smtp_pass") or ""
+    if not password:
+        raise ApiError("Enter the password.")
+    host, port = find_mail_server(provider, email, password)
+    new = {"smtp_host": host, "smtp_port": str(port), "smtp_user": email, "smtp_pass": password, "smtp_from_name": str(b.get("from_name") or "").strip()}
+    send_email({**s, **new}, email, f"{APP_NAME} test e-mail", "It works! Eazy Invoice can now send invoices and receipts by e-mail.")
+    put_settings(new)
+    return api_settings_get(h, q)
 
 
 def send_email(s, to, subject, body, attachment=None):
@@ -2021,14 +2125,8 @@ def send_email(s, to, subject, body, attachment=None):
     if attachment:
         msg.add_attachment(attachment[1], maintype="application", subtype="pdf", filename=attachment[0])
     port = to_int(s.get("smtp_port"), 587)
-    ctx = ssl.create_default_context()
     try:
-        if port == 465:
-            srv = smtplib.SMTP_SSL(s["smtp_host"], port, timeout=25, context=ctx)
-        else:
-            srv = smtplib.SMTP(s["smtp_host"], port, timeout=25)
-            srv.starttls(context=ctx)
-        with srv:
+        with smtp_open(s["smtp_host"], port, 25) as srv:
             srv.login(s["smtp_user"], s["smtp_pass"])
             srv.send_message(msg)
     except smtplib.SMTPAuthenticationError:
@@ -2064,10 +2162,18 @@ def api_email_test(h, q):
     return {"ok": True}
 
 
+MAIL_HELP_PAGES = {
+    "zoho": "https://accounts.zoho.com/home#security/app_password",
+    "gmail": "https://myaccount.google.com/apppasswords",
+    "yahoo": "https://login.yahoo.com/account/security",
+    "icloud": "https://account.apple.com/account/manage",
+}
+
+
 def api_open_url(h, q):
-    """Open a mailto link (or the releases / feedback page) with the system's default handler."""
+    """Open a mailto link (or the releases / feedback / app password page) with the system's default handler."""
     url = str(h.body().get("url") or "")
-    if not (url.startswith("mailto:") or url == RELEASES_PAGE
+    if not (url.startswith("mailto:") or url == RELEASES_PAGE or url in MAIL_HELP_PAGES.values()
             or url.startswith(f"https://github.com/{UPDATE_REPO}/issues/new")):
         raise ApiError("This link cannot be opened.")
     if os.name == "nt":
@@ -2317,6 +2423,7 @@ ROUTES = [
     ("POST", r"/api/invoices/(\d+)/shared", api_invoice_mark_shared),
     ("POST", r"/api/invoices/(\d+)/email", api_invoice_email),
     ("POST", r"/api/email/test", api_email_test),
+    ("POST", r"/api/email/connect", api_email_connect),
     ("POST", r"/api/open-url", api_open_url),
     ("GET", r"/api/export/(invoices|items|payments|customers)", api_export),
     ("GET", r"/api/update/check", api_update_check),
@@ -3853,6 +3960,17 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .f label{font-size:12.5px;font-weight:600;color:var(--ink-2)}
 .f label em{color:var(--red);font-style:normal}
 .f .hint{font-size:12px;color:var(--muted)}
+.mail-p{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.mail-p button{min-height:44px;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:inherit;font-size:13.5px;font-weight:600;cursor:pointer}
+@media (hover:hover){.mail-p button:hover{border-color:var(--accent)}}.mail-p button.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);color:var(--accent)}
+.mail-box{display:grid;gap:16px;padding:16px;border:1px solid var(--line);border-radius:12px}
+.mail-box .hint{font-size:13px;color:var(--muted);line-height:1.5}
+.mail-step{display:grid;grid-template-columns:24px minmax(0,1fr);gap:12px}.mail-step>div{display:grid;gap:8px;justify-items:start}.mail-step .row{width:100%}
+.mail-step>i{width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:12.5px;line-height:24px;font-weight:600;font-style:normal;text-align:center}
+.mail-on{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.mail-on>svg{color:var(--green);flex:none}.mail-on>div:nth-child(2){flex:1 1 180px;min-width:0;overflow-wrap:anywhere;font-size:14px}
+.mail-act{display:flex;gap:8px;flex-wrap:wrap}
+.mail-man summary{cursor:pointer;font-size:13.5px;color:var(--ink-2);padding:6px 0}.mail-man>div{display:grid;gap:14px;padding-top:10px}
+@media (max-width:860px){.mail-p{grid-template-columns:repeat(2,minmax(0,1fr))}.mail-box{padding:14px}}
 .in{height:40px;border:1px solid var(--line);border-radius:10px;padding:0 12px;background:#fff;outline:0;transition:.15s;width:100%}
 textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-height:1.5}
 .in:focus{border-color:var(--accent);box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 14%,transparent)}
@@ -4225,6 +4343,55 @@ let S={};
 // The same page runs in the web version (web/): there the server is a PHP script reached as ?r=/api/…, and it sets EZ_WEB.
 const WEB=!!window.EZ_WEB;
 const U=p=>WEB?'?r='+p.replace('?','&'):p;
+/* ------------------------------------------------------------------ connect e-mail */
+// key: name, page where the app password is made, the way to it on that page, note
+const MAILP={
+ zoho:['Zoho Mail','https://accounts.zoho.com/home#security/app_password','Security → App Passwords → Generate New Password','Zoho’s free plan may not let other apps send e-mail. Paid plans can.'],
+ gmail:['Gmail','https://myaccount.google.com/apppasswords','Type a name, then press Create','Turn on 2-Step Verification in your Google account first, otherwise this page is not available.'],
+ microsoft:['Microsoft 365','','','For work addresses. Your Microsoft 365 admin must have Authenticated SMTP turned on. Personal Outlook and Hotmail addresses no longer work.'],
+ yahoo:['Yahoo','https://login.yahoo.com/account/security','Generate app password',''],
+ icloud:['iCloud','https://account.apple.com/account/manage','Sign-In and Security → App-Specific Passwords','Turn on two-factor authentication for your Apple Account first.'],
+ hostinger:['Hostinger','','',''],
+ titan:['Titan','','',''],
+ own:['My own hosting','','','For e-mail that came with your website, such as cPanel. The mail server is found from your address.'],
+};
+let mailPick='';
+function mailCard(){
+  const on=S.smtp_host&&S.has_smtp_pass,k=mailPick,p=MAILP[k];
+  return `<div class="card set-sec" id="mail"><div class="card-h"><div><h3>E-mail sending <span class="muted" style="font-weight:400;font-size:13px">— optional</span></h3><div class="desc">Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.</div></div>${on?'<span class="chip s-paid">Ready</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
+   ${on?`<div class="mail-on">${ic('check',18)}<div><b data-raw>${esc(S.smtp_user)}</b><div class="muted">Connected</div></div><div class="mail-act"><button type="button" class="btn sm" data-mailtest>${ic('send',15)} Send a test e-mail</button><button type="button" class="btn sm ghost danger" id="smtpClear">Disconnect</button></div></div>`:''}
+   <div class="f"><label>${on?'Connect another address':'Where is your e-mail?'}</label><div class="mail-p">${Object.keys(MAILP).map(x=>`<button type="button" data-mailp="${x}" class="${x===k?'on':''}" aria-pressed="${x===k}">${MAILP[x][0]}</button>`).join('')}</div></div>
+   ${p?`<div class="mail-box">
+     ${p[3]?`<div class="hint">${p[3]}</div>`:''}
+     ${p[1]?`<div class="mail-step"><i>1</i><div><b>Make an app password</b><div class="hint">${p[2]}</div><button type="button" class="btn sm" id="mailPage">${ic('lock',15)} Open the page</button></div></div>`:''}
+     <div class="mail-step"><i>${p[1]?2:1}</i><div><b>${p[1]?'Paste it here':'Sign in with your mailbox'}</b>
+       <div class="row c2"><div class="f"><label>Your e-mail address</label><input class="in" id="mailUser" type="email" autocomplete="off" autocapitalize="off" value="${esc(S.smtp_user||S.company_email||'')}" placeholder="you@yourcompany.com"></div>
+       <div class="f"><label>${p[1]?'App password':'E-mail password'}</label><input class="in" id="mailPass" type="password" autocomplete="new-password"></div></div></div></div>
+     <div class="mail-step"><i>${p[1]?3:2}</i><div><button type="button" class="btn primary" id="mailGo">${ic('send',15)} Connect and send a test</button><div class="hint">The right server is found for you. A test e-mail goes to your own address, and nothing is saved unless it works.</div></div></div>
+   </div>`:''}
+   <details class="mail-man"><summary>Manual settings</summary><div>
+     <div class="row c2">${field('Mail server (SMTP)','smtp_host',S.smtp_host,{ph:'smtp.example.com'})}${field('Port','smtp_port',S.smtp_port,{type:'number',hint:'587 (most) or 465'})}
+     ${field('Your e-mail address','smtp_user',S.smtp_user,{type:'email',ph:'you@yourcompany.com'})}${field('Password','smtp_pass','',{type:'password',ph:S.has_smtp_pass?'•••••••• (saved — leave empty to keep)':'',attrs:'autocomplete="new-password"'})}</div>
+     <div><button type="button" class="btn" data-mailtest>${ic('send',15)} Save and send a test</button></div></div></details>
+   <div class="row c2">${field('Sender name','smtp_from_name',S.smtp_from_name,{ph:S.company_name,hint:'The name your customers see.'})}</div>
+  </div></div>`;
+}
+function bindMail(saveAll){
+  const box=$('#mail');
+  const again=()=>{const t=document.createElement('template');const n=$('[name=smtp_from_name]').value;t.innerHTML=mailCard();$('#mail').replaceWith(t.content.firstElementChild);$('[name=smtp_from_name]').value=n;bindMail(saveAll)};
+  const busy=async(b,txt,fn)=>{const o=b.innerHTML;b.disabled=true;b.innerHTML='<span class="spin"></span> '+txt;try{await fn()}catch(e){fail(e)}finally{b.disabled=false;b.innerHTML=o}};
+  $$('[data-mailp]',box).forEach(b=>b.onclick=()=>{const u=$('#mailUser'),v=u&&u.value;mailPick=b.dataset.mailp;again();if(v)$('#mailUser').value=v});
+  const pg=$('#mailPage');if(pg)pg.onclick=()=>openUrl(MAILP[mailPick][1]).catch(fail);
+  const go=$('#mailGo');
+  if(go){go.onclick=()=>busy(go,'Connecting…',async()=>{
+      const email=$('#mailUser').value.trim();
+      S=await api('POST','/api/email/connect',{provider:mailPick,email,password:$('#mailPass').value,from_name:$('[name=smtp_from_name]').value});
+      mailPick='';again();toast('Connected. Test e-mail sent to '+email)});
+    $('#mailPass').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();go.click()}}}
+  $$('[data-mailtest]',box).forEach(b=>b.onclick=()=>busy(b,'Sending…',async()=>{
+    await saveAll();const to=S.smtp_user||S.company_email;await api('POST','/api/email/test',{to});again();toast('Test e-mail sent to '+to)}));
+  const sc=$('#smtpClear');if(sc)sc.onclick=async()=>{try{S=await api('PUT','/api/settings',{clear_smtp_pass:true});again();toast('E-mail disconnected')}catch(e){fail(e)}};
+}
 async function openUrl(url){  // the desktop app asks Windows to open it; in the web version the browser does
   if(!WEB)return api('POST','/api/open-url',{url});
   if(url.startsWith('mailto:'))location.href=url;else window.open(url,'_blank','noopener');
@@ -5285,13 +5452,7 @@ async function pgSettings(){
      ${field('Receipt prefix','receipt_prefix',S.receipt_prefix)}${field('Next receipt no.','next_receipt',S.next_receipt,{type:'number',attrs:'min="1"'})}<div></div>
      ${field('Delivery order prefix','do_prefix',S.do_prefix)}${field('Next delivery order no.','next_do',S.next_do,{type:'number',attrs:'min="1"'})}<div></div></div>
    </div></div>
-   <div class="card set-sec" id="mail"><div class="card-h"><div><h3>E-mail sending <span class="muted" style="font-weight:400;font-size:13px">— optional</span></h3><div class="desc">Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.</div></div>${S.smtp_host&&S.has_smtp_pass?'<span class="chip s-paid">Ready</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
-     <div style="display:flex;gap:8px;flex-wrap:wrap"><span class="muted" style="font-size:13px;align-self:center">Quick setup:</span>
-       <button type="button" class="btn sm" data-smtp="smtp.gmail.com|587">Gmail</button><button type="button" class="btn sm" data-smtp="smtp.office365.com|587">Outlook / Microsoft 365</button><button type="button" class="btn sm" data-smtp="smtp.mail.yahoo.com|465">Yahoo</button></div>
-     <div class="row c2">${field('Your e-mail address','smtp_user',S.smtp_user,{type:'email',ph:'you@gmail.com'})}${field('App password','smtp_pass','',{type:'password',ph:S.has_smtp_pass?'•••••••• (saved — leave empty to keep)':'',hint:'Gmail / Outlook: create an <b>App Password</b> in your account security settings. Your normal password will not work.'})}
-     ${field('Mail server (SMTP)','smtp_host',S.smtp_host,{ph:'smtp.gmail.com'})}${field('Port','smtp_port',S.smtp_port,{type:'number',hint:'587 (most) or 465'})}
-     ${field('Sender name','smtp_from_name',S.smtp_from_name,{ph:S.company_name})}<div class="f"><label>&nbsp;</label><div style="display:flex;gap:8px"><button type="button" class="btn" id="smtpTest">${ic('send',15)} Send a test e-mail</button>${S.has_smtp_pass?'<button type="button" class="btn ghost danger" id="smtpClear">Remove password</button>':''}</div></div></div>
-   </div></div>
+   ${mailCard()}
    <div class="card set-sec" id="lang"><div class="card-h"><div><h3>Language · Bahasa · 语言</h3><div class="desc">The app and your documents can use different languages.</div></div></div><div class="card-b">
      <div class="row c2"><div class="f"><label>App language</label><select class="in" name="lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select></div>
        <div class="f"><label>Documents &amp; messages to customers</label><select class="in" name="doc_lang" data-raw>${LANGS.map(l=>`<option value="${l[0]}" ${l[0]===(S.doc_lang||'en')?'selected':''}>${l[1]}</option>`).join('')}</select>
@@ -5340,7 +5501,6 @@ async function pgSettings(){
   $$('#sw button').forEach(b=>b.onclick=()=>pick(b.dataset.c));
   $$('#stSet [data-style]').forEach(b=>b.onclick=()=>{$('[name=doc_style]').value=b.dataset.style;$$('#stSet [data-style]').forEach(x=>x.classList.toggle('on',x===b))});
   $('#customC').oninput=e=>pick(e.target.value);
-  $$('[data-smtp]').forEach(b=>b.onclick=()=>{const [h,p]=b.dataset.smtp.split('|');$('[name=smtp_host]').value=h;$('[name=smtp_port]').value=p;$('[name=smtp_user]').focus()});
   const collect=()=>{const f=formData($('#setForm'));f.logo=logo;f.einvoice_enabled=f.einvoice_enabled?'1':'0';return f};
   const saveAll=async()=>{const f=collect();if(!f.company_name.trim())throw new Error('Business name is required.');S=await api('PUT','/api/settings',f);applyAccent()};
   $('#saveSet').onclick=async e=>{
@@ -5348,9 +5508,7 @@ async function pgSettings(){
     const langBefore=S.lang||'en';
     try{await saveAll();if((S.lang||'en')!==langBefore){location.reload();return}toast('Settings saved');renderShell();route()}catch(err){fail(err)}finally{btn.disabled=false}
   };
-  $('#smtpTest').onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
-    try{await saveAll();await api('POST','/api/email/test',{to:S.company_email||S.smtp_user});toast('Test e-mail sent to '+(S.company_email||S.smtp_user));renderShell();route()}catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
-  const sc=$('#smtpClear');if(sc)sc.onclick=async()=>{try{S=await api('PUT','/api/settings',{clear_smtp_pass:true});toast('E-mail password removed');route()}catch(e){fail(e)}};
+  bindMail(saveAll);
   const ct=$('[name=close_to_tray]');if(ct)ct.onchange=async e=>{try{S=await api('PUT','/api/settings',{close_to_tray:e.target.checked?'1':'0'});toast(e.target.checked?'Closing the window keeps Eazy Invoice in the tray':'Closing the window quits Eazy Invoice')}catch(err){fail(err)}};
   $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
   $('#updBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
@@ -5953,23 +6111,52 @@ Object.assign(TR.ms,{
 "Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.": "Hantar invois dan resit terus dari Eazy Invoice, dengan PDF dilampirkan. Tanpa ini, aplikasi e-mel anda akan dibuka.",
 "Ready": "Sedia",
 "Off": "Mati",
-"Quick setup:": "Persediaan pantas:",
 "Gmail": "Gmail",
 "Outlook / Microsoft 365": "Outlook / Microsoft 365",
 "Yahoo": "Yahoo",
 "Your e-mail address": "Alamat e-mel anda",
-"you@gmail.com": "anda@gmail.com",
 "App password": "Kata laluan aplikasi",
-"Gmail / Outlook: create an": "Gmail / Outlook: cipta",
 "App Password": "App Password",
-"in your account security settings. Your normal password will not work.": "dalam tetapan keselamatan akaun anda. Kata laluan biasa tidak akan berfungsi.",
 "Mail server (SMTP)": "Pelayan mel (SMTP)",
 "Port": "Port",
 "587 (most) or 465": "587 (kebanyakan) atau 465",
 "Sender name": "Nama pengirim",
 "Send a test e-mail": "Hantar e-mel ujian",
 "Remove password": "Buang kata laluan",
-"E-mail password removed": "Kata laluan e-mel dibuang",
+"Connected": "Disambungkan",
+"Disconnect": "Putuskan",
+"Connect another address": "Sambung alamat lain",
+"Where is your e-mail?": "Di mana e-mel anda?",
+"My own hosting": "Hosting sendiri",
+"Make an app password": "Cipta kata laluan aplikasi",
+"Open the page": "Buka halaman",
+"Paste it here": "Tampal di sini",
+"Sign in with your mailbox": "Log masuk dengan peti mel anda",
+"E-mail password": "Kata laluan e-mel",
+"Connect and send a test": "Sambung dan hantar ujian",
+"The right server is found for you. A test e-mail goes to your own address, and nothing is saved unless it works.": "Pelayan yang betul dicari untuk anda. E-mel ujian dihantar ke alamat anda sendiri, dan tiada apa disimpan jika tidak berjaya.",
+"Manual settings": "Tetapan manual",
+"Save and send a test": "Simpan dan hantar ujian",
+"The name your customers see.": "Nama yang dilihat pelanggan anda.",
+"Connecting…": "Menyambung…",
+"E-mail disconnected": "E-mel diputuskan",
+"Security → App Passwords → Generate New Password": "Security → App Passwords → Generate New Password",
+"Zoho’s free plan may not let other apps send e-mail. Paid plans can.": "Pelan percuma Zoho mungkin tidak membenarkan aplikasi lain menghantar e-mel. Pelan berbayar boleh.",
+"Type a name, then press Create": "Taip nama, kemudian tekan Create",
+"Turn on 2-Step Verification in your Google account first, otherwise this page is not available.": "Hidupkan Pengesahan 2 Langkah dalam akaun Google anda dahulu, jika tidak halaman ini tidak tersedia.",
+"For work addresses. Your Microsoft 365 admin must have Authenticated SMTP turned on. Personal Outlook and Hotmail addresses no longer work.": "Untuk alamat kerja. Pentadbir Microsoft 365 anda mesti menghidupkan Authenticated SMTP. Alamat peribadi Outlook dan Hotmail tidak lagi boleh digunakan.",
+"Generate app password": "Generate app password",
+"Sign-In and Security → App-Specific Passwords": "Sign-In and Security → App-Specific Passwords",
+"Turn on two-factor authentication for your Apple Account first.": "Hidupkan pengesahan dua faktor untuk Akaun Apple anda dahulu.",
+"For e-mail that came with your website, such as cPanel. The mail server is found from your address.": "Untuk e-mel yang datang bersama laman web anda, seperti cPanel. Pelayan mel dicari daripada alamat anda.",
+"Choose your e-mail provider.": "Pilih penyedia e-mel anda.",
+"Enter the password.": "Masukkan kata laluan.",
+"The password was not accepted. Use an app password made for Eazy Invoice, not the password you sign in with.": "Kata laluan tidak diterima. Gunakan kata laluan aplikasi yang dicipta untuk Eazy Invoice, bukan kata laluan log masuk anda.",
+"The password was not accepted. Check the e-mail address and the password.": "Kata laluan tidak diterima. Semak alamat e-mel dan kata laluan.",
+"Microsoft has sending by password switched off for this mailbox. Ask your Microsoft 365 admin to turn on Authenticated SMTP for it.": "Microsoft telah mematikan penghantaran dengan kata laluan untuk peti mel ini. Minta pentadbir Microsoft 365 anda menghidupkan Authenticated SMTP.",
+"Microsoft no longer lets apps send from personal Outlook and Hotmail addresses with a password. Use another address, such as Gmail or Zoho.": "Microsoft tidak lagi membenarkan aplikasi menghantar daripada alamat peribadi Outlook dan Hotmail dengan kata laluan. Gunakan alamat lain, seperti Gmail atau Zoho.",
+"No mail server found for this address. Ask your hosting company for the mail server name and fill it in under Manual settings.": "Pelayan mel tidak ditemui untuk alamat ini. Tanya syarikat hosting anda nama pelayan mel dan isikan di Tetapan manual.",
+"The mail server could not be reached. Sending ports 465 and 587 may be blocked here: ask your hosting or internet company to open them.": "Pelayan mel tidak dapat dihubungi. Port penghantaran 465 dan 587 mungkin disekat: minta syarikat hosting atau internet anda membukanya.",
 "Language · Bahasa · 语言": "Language · Bahasa · 语言",
 "Language": "Bahasa",
 "The app and your documents can use different languages.": "Aplikasi dan dokumen anda boleh menggunakan bahasa yang berbeza.",
@@ -6488,23 +6675,52 @@ Object.assign(TR.zh,{
 "Send invoices and receipts straight from Eazy Invoice, with the PDF attached. Without this, your e-mail app opens instead.": "直接从 Eazy Invoice 发送发票和收据并自动附上 PDF。未设定时会改为打开您的电邮软件。",
 "Ready": "已就绪",
 "Off": "关闭",
-"Quick setup:": "快速设定：",
 "Gmail": "Gmail",
 "Outlook / Microsoft 365": "Outlook / Microsoft 365",
 "Yahoo": "Yahoo",
 "Your e-mail address": "您的电邮地址",
-"you@gmail.com": "you@gmail.com",
 "App password": "应用专用密码",
-"Gmail / Outlook: create an": "Gmail / Outlook：请在账户安全设置中创建",
 "App Password": "App Password（应用专用密码）",
-"in your account security settings. Your normal password will not work.": "。普通登录密码无法使用。",
 "Mail server (SMTP)": "邮件服务器（SMTP）",
 "Port": "端口",
 "587 (most) or 465": "587（大部分）或 465",
 "Sender name": "发件人名称",
 "Send a test e-mail": "发送测试电邮",
 "Remove password": "移除密码",
-"E-mail password removed": "电邮密码已移除",
+"Connected": "已连接",
+"Disconnect": "断开连接",
+"Connect another address": "连接另一个邮箱",
+"Where is your e-mail?": "您用的是哪家邮箱？",
+"My own hosting": "自己的主机邮箱",
+"Make an app password": "生成应用专用密码",
+"Open the page": "打开设置页面",
+"Paste it here": "粘贴到这里",
+"Sign in with your mailbox": "填写邮箱账号",
+"E-mail password": "邮箱密码",
+"Connect and send a test": "连接并发送测试",
+"The right server is found for you. A test e-mail goes to your own address, and nothing is saved unless it works.": "系统会自动找到正确的服务器，并发一封测试电邮给您自己。成功了才会保存。",
+"Manual settings": "手动设置",
+"Save and send a test": "保存并发送测试",
+"The name your customers see.": "客户收到电邮时看到的名称。",
+"Connecting…": "正在连接…",
+"E-mail disconnected": "邮箱已断开",
+"Security → App Passwords → Generate New Password": "在页面里点 Security → App Passwords → Generate New Password",
+"Zoho’s free plan may not let other apps send e-mail. Paid plans can.": "Zoho 免费版可能不允许其他软件发信，付费版可以。",
+"Type a name, then press Create": "输入一个名称，再点 Create",
+"Turn on 2-Step Verification in your Google account first, otherwise this page is not available.": "请先在 Google 账号开启两步验证，否则打不开这个页面。",
+"For work addresses. Your Microsoft 365 admin must have Authenticated SMTP turned on. Personal Outlook and Hotmail addresses no longer work.": "适用于公司邮箱，需要 Microsoft 365 管理员开启 Authenticated SMTP。个人的 Outlook 和 Hotmail 邮箱已经不能用。",
+"Generate app password": "在页面里点 Generate app password",
+"Sign-In and Security → App-Specific Passwords": "在页面里点 Sign-In and Security → App-Specific Passwords",
+"Turn on two-factor authentication for your Apple Account first.": "请先为 Apple 账号开启双重认证。",
+"For e-mail that came with your website, such as cPanel. The mail server is found from your address.": "适用于网站主机附带的邮箱，例如 cPanel。系统会根据您的邮箱地址找到服务器。",
+"Choose your e-mail provider.": "请选择您的邮箱服务商。",
+"Enter the password.": "请输入密码。",
+"The password was not accepted. Use an app password made for Eazy Invoice, not the password you sign in with.": "密码不对。请使用为 Eazy Invoice 生成的应用专用密码，不是平时登录用的密码。",
+"The password was not accepted. Check the e-mail address and the password.": "密码不对。请检查邮箱地址和密码。",
+"Microsoft has sending by password switched off for this mailbox. Ask your Microsoft 365 admin to turn on Authenticated SMTP for it.": "Microsoft 关闭了这个邮箱的密码发信功能。请让 Microsoft 365 管理员为它开启 Authenticated SMTP。",
+"Microsoft no longer lets apps send from personal Outlook and Hotmail addresses with a password. Use another address, such as Gmail or Zoho.": "Microsoft 不再允许软件用密码从个人 Outlook 和 Hotmail 邮箱发信。请改用其他邮箱，例如 Gmail 或 Zoho。",
+"No mail server found for this address. Ask your hosting company for the mail server name and fill it in under Manual settings.": "找不到这个邮箱的服务器。请向主机商询问邮件服务器名称，再填到「手动设置」。",
+"The mail server could not be reached. Sending ports 465 and 587 may be blocked here: ask your hosting or internet company to open them.": "连接不到邮件服务器。发信端口 465 和 587 可能被封锁，请让主机商或网络公司开放。",
 "Language · Bahasa · 语言": "Language · Bahasa · 语言",
 "Language": "语言",
 "The app and your documents can use different languages.": "软件界面和单据可以使用不同语言。",
@@ -6714,6 +6930,8 @@ TRX.ms.push([/^(\d+) of (\d+) done — nice!$/,"$1 daripada $2 selesai — bagus
 [/^Saved (.+) to Downloads$/,"$1 disimpan ke folder Downloads"],
 [/^Saved (.+)$/,"Disimpan: $1"],
 [/^Test e-mail sent to (.+)$/,"E-mel ujian dihantar kepada $1"],
+[/^Connected\. Test e-mail sent to (.+)$/,"Disambungkan. E-mel ujian dihantar kepada $1"],
+[/^The security certificate of (.+) does not match its name\..*$/,"Sijil keselamatan $1 tidak sepadan dengan namanya. Tanya syarikat hosting anda nama pelayan mel yang betul dan isikan di Tetapan manual."],
 [/^Restored (.+)$/,"Dipulihkan: $1"],
 [/^Amount \((.+)\)$/,"Amaun ($1)"],
 [/^Price \((.+)\)$/,"Harga ($1)"],
@@ -6774,6 +6992,8 @@ TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
 [/^Saved (.+) to Downloads$/,"已保存 $1 到“下载”文件夹"],
 [/^Saved (.+)$/,"已保存 $1"],
 [/^Test e-mail sent to (.+)$/,"测试电邮已发送到 $1"],
+[/^Connected\. Test e-mail sent to (.+)$/,"已连接，测试电邮已发送到 $1"],
+[/^The security certificate of (.+) does not match its name\..*$/,"$1 的安全证书和名称不符。请向主机商询问正确的邮件服务器名称，再填到「手动设置」。"],
 [/^Restored (.+)$/,"已恢复 $1"],
 [/^Amount \((.+)\)$/,"金额（$1）"],
 [/^Price \((.+)\)$/,"单价（$1）"],

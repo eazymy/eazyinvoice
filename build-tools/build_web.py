@@ -66,7 +66,7 @@ def build():
         "version": app.APP_VERSION, "repo": app.UPDATE_REPO, "update_url": app.UPDATE_URL, "releases_page": app.RELEASES_PAGE,
         "feedback_email": app.FEEDBACK_EMAIL, "schema": app.SCHEMA, "tables": tables(), "settings": app.DEFAULT_SETTINGS,
         "public_keys": app.PUBLIC_SETTING_KEYS, "share_text": app.SHARE_TEXT, "doc_text": app.DOC_TEXT, "doc_defaults": app.DOC_DEFAULTS,
-        "months_ms": app.MONTHS_MS, "id_types": app.ID_TYPES,
+        "months_ms": app.MONTHS_MS, "id_types": app.ID_TYPES, "mail_servers": app.MAIL_SERVERS,
         "logo": re.search(r"^const LOGO='(.+)';$", app.APP_HTML, re.M).group(1),
     }
     write(os.path.join(out, "app", "data.php"),

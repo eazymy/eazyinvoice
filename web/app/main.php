@@ -332,7 +332,7 @@ function routes(): array
         }),
         'GET /api/settings' => 'api_settings_get', 'PUT /api/settings' => 'api_settings_put', 'POST /api/onboard' => 'api_onboard',
         'POST /api/password' => 'api_password', 'POST /api/username' => 'api_username', 'GET /api/next-number' => 'api_next_number', 'GET /api/feedback' => 'api_feedback',
-        'GET /api/backup' => 'api_backup', 'POST /api/restore' => 'api_restore', 'POST /api/email/test' => 'api_email_test',
+        'GET /api/backup' => 'api_backup', 'POST /api/restore' => 'api_restore', 'POST /api/email/test' => 'api_email_test', 'POST /api/email/connect' => 'api_email_connect',
         'GET /api/export/(invoices|items|payments|customers)' => 'api_export',
         'GET /api/update/check' => 'api_update_check', 'POST /api/update/install' => 'api_update_install',
         'GET /api/companies' => 'api_companies_list', 'POST /api/companies' => 'api_company_create', 'POST /api/companies/switch' => 'api_company_switch',

@@ -6,6 +6,27 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.6.0
+
+- Connecting your e-mail is now a few clicks: choose Zoho Mail, Gmail, Microsoft 365, Yahoo, iCloud, Hostinger, Titan or your own hosting, paste the password, and press Connect. The right mail server is found for you, a test e-mail is sent, and nothing is saved unless it works.
+- For Zoho, Gmail, Yahoo and iCloud there is a button to the page where the app password is made.
+- When connecting fails, the message says why: wrong password, blocked port, or sending switched off by Microsoft.
+- An e-mail that was sent is no longer reported as failed when the mail server ends the connection in an unusual way (Windows app).
+
+### 中文
+
+- 连接邮箱现在只要点几下：选择 Zoho Mail、Gmail、Microsoft 365、Yahoo、iCloud、Hostinger、Titan 或自己的主机邮箱，粘贴密码，再点「连接」。系统会自动找到正确的服务器，并发一封测试电邮，成功了才会保存。
+- Zoho、Gmail、Yahoo 和 iCloud 都有按钮，可以直接打开生成应用专用密码的页面。
+- 连接失败时会说明原因：密码不对、端口被封锁，或 Microsoft 关闭了发信功能。
+- 有些邮件服务器结束连接的方式比较特别，电邮明明已经发出却显示失败，这个问题修好了（Windows 版）。
+
+### Bahasa Melayu
+
+- Menyambung e-mel kini hanya beberapa klik: pilih Zoho Mail, Gmail, Microsoft 365, Yahoo, iCloud, Hostinger, Titan atau hosting sendiri, tampal kata laluan, dan tekan Sambung. Pelayan mel yang betul dicari untuk anda, e-mel ujian dihantar, dan tiada apa disimpan jika tidak berjaya.
+- Untuk Zoho, Gmail, Yahoo dan iCloud ada butang ke halaman untuk mencipta kata laluan aplikasi.
+- Apabila sambungan gagal, sebabnya dinyatakan: kata laluan salah, port disekat, atau penghantaran dimatikan oleh Microsoft.
+- E-mel yang sudah dihantar tidak lagi dilaporkan gagal apabila pelayan mel menamatkan sambungan dengan cara luar biasa (aplikasi Windows).
+
 ## 2.5.2
 
 - Long lists now come in pages of 25: invoices, quotations, customers, items and the invoices in a report. You can jump to any page, and going back from an invoice returns to the same page, filter and search.

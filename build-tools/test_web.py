@@ -8,6 +8,7 @@ MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks o
         the tables of a sample Crater are made in the same database: never use a database with a real Crater).
         Several servers: separate them with a space.
 """
+import base64
 import contextlib
 import csv
 import http.cookiejar
@@ -18,10 +19,12 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -101,9 +104,9 @@ def diff(a, b, path=""):
     return "" if a == b else f"{path}: {str(a)[:300]!r} != {str(b)[:300]!r}"
 
 
-def start(cmd, port, cwd=None):
+def start(cmd, port, cwd=None, env=None):
     log = open(os.path.join(tmp, f"{port}.log"), "wb")
-    procs.append(subprocess.Popen(cmd, stdout=log, stderr=log, cwd=cwd))
+    procs.append(subprocess.Popen(cmd, stdout=log, stderr=log, cwd=cwd, env=env))
     for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", port), 0.3).close()
@@ -405,6 +408,126 @@ def security(web):
     ok(anon("POST", "/api/login", {"password": "third password", "username": "admin"})[0] == 429, "limit also stops the right password")
 
 
+class MailServer(threading.Thread):
+    """A small mail server on this computer (TLS from the start, like port 465) that knows one password."""
+
+    def __init__(self, cert):
+        super().__init__(daemon=True)
+        self.sock, self.mails, self.logins, self.answer = socket.create_server(("127.0.0.1", 0)), [], [], "535 5.7.8 Authentication failed"
+        self.port = self.sock.getsockname()[1]
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cert)
+        self.start()
+
+    def run(self):
+        while True:
+            threading.Thread(target=self.serve, args=(self.sock.accept()[0],), daemon=True).start()
+
+    def serve(self, conn):
+        try:
+            with self.ctx.wrap_socket(conn, server_side=True) as c, c.makefile("rwb") as f:
+                def say(x):
+                    f.write(x.encode() + b"\r\n")
+                    f.flush()
+                say("220 test")
+                while line := f.readline().decode().strip():
+                    cmd = line.upper()
+                    if cmd.startswith("EHLO"):
+                        say("250-test\r\n250 AUTH PLAIN")
+                    elif cmd.startswith("AUTH PLAIN"):
+                        word = line.split()[2:]
+                        if not word:
+                            say("334 ")
+                            word = [f.readline().decode().strip()]
+                        login = base64.b64decode(word[0]).decode().split("\0")[1:]
+                        self.logins.append(login)
+                        say("235 ok" if login[1] == "abcdefgh" else self.answer)
+                    elif cmd == "DATA":
+                        say("354 go")
+                        mail = b""
+                        while (x := f.readline()) != b".\r\n":
+                            mail += x
+                        self.mails.append(mail.decode())
+                        say("250 ok")
+                    else:
+                        say("250 ok")
+                        if cmd == "QUIT":
+                            return
+        except OSError:
+            pass
+
+
+def connect_mail(web):
+    """The Connect e-mail button, in both versions, with the provider's address replaced by the test server."""
+    cert = os.path.join(tmp, "mail.pem")
+    if not os.path.exists(cert):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                        "-keyout", cert + ".key", "-out", cert + ".crt"], check=True, capture_output=True)
+        with open(cert, "w") as f:
+            f.write(open(cert + ".key").read() + open(cert + ".crt").read())
+    env = {**os.environ, "SSL_CERT_FILE": cert + ".crt"}
+    srv = MailServer(cert)
+    dead = free_port()
+    port = free_port()
+    start([sys.executable, "-c", f"""
+import sys; sys.path.insert(0, {root!r}); sys.dont_write_bytecode = True
+import smtplib, eazy_invoice as app
+app.MAIL_SERVERS['zoho'] = {{'hosts': ['localhost', 'localhost'], 'ports': [{srv.port}]}}
+app.MAIL_SERVERS['gmail'] = {{'hosts': ['localhost'], 'ports': [{dead}, {srv.port}]}}
+app.MAIL_SERVERS['titan'] = {{'hosts': ['localhost'], 'ports': [{dead}]}}
+app.MAIL_SERVERS['microsoft'] = {{'hosts': ['localhost'], 'ports': [{srv.port}]}}
+app.MAIL_SERVERS['hostinger'] = {{'hosts': ['127.0.0.1'], 'ports': [{srv.port}]}}
+def smtp_connect(host, port, timeout):
+    return smtplib.SMTP_SSL(host, port, timeout=timeout, context=app.ssl.create_default_context())
+app.smtp_connect = smtp_connect
+app.main()
+""", "--no-browser", "--port", str(port), "--data-dir", os.path.join(tmp, f"mail{port}")], port, env=env)
+    desk = Client("desktop", f"http://127.0.0.1:{port}", False)
+    # the web version: a copy of the installed one, with test servers in data.php and "TLS from the start" on every port
+    top = os.path.join(tmp, web.name + "-mail")
+    shutil.copytree(os.path.dirname(web.dir), top)
+    app = os.path.join(top, "invoice", "app")
+    data = open(app + "/data.php", encoding="utf-8").read()
+    servers = f"""'mail_servers'=>['zoho'=>['hosts'=>['localhost','localhost'],'ports'=>[{srv.port}]],'gmail'=>['hosts'=>['localhost'],'ports'=>[{dead},{srv.port}]],
+        'titan'=>['hosts'=>['localhost'],'ports'=>[{dead}]],'microsoft'=>['hosts'=>['localhost'],'ports'=>[{srv.port}]],'hostinger'=>['hosts'=>['127.0.0.1'],'ports'=>[{srv.port}]],'old'=>["""
+    ok(data.count("'mail_servers'=>[") == 1, "mail servers in data.php")
+    with open(app + "/data.php", "w", encoding="utf-8") as f:
+        f.write(data.replace("'mail_servers'=>[", servers).replace("'own'=>['hosts'=>['mail.{domain}','smtp.{domain}','{domain}'],'ports'=>[465,587]]", "'own'=>['hosts'=>[],'ports'=>[]]]", 1))
+    mail = open(app + "/mail.php", encoding="utf-8").read()
+    ok(mail.count("$port === 465 ? 'ssl' : 'tls'") == 1, "TLS choice in mail.php")
+    with open(app + "/mail.php", "w", encoding="utf-8") as f:
+        f.write(mail.replace("$port === 465 ? 'ssl' : 'tls'", "'ssl'"))
+    port = free_port()
+    start(["php", "-S", f"127.0.0.1:{port}", "-t", top], port, env=env)
+    copy = Client(web.name + "-mail", f"http://127.0.0.1:{port}/invoice", True)
+    code, x = copy("POST", "/api/login", {"password": PASSWORD, "username": "Boss.陈"})
+    ok(code == 200, f"log in to the copy {x}")
+    for c in (desk, copy):
+        go = lambda provider, email="me@shop.my", password="abcd efgh", **k: c("POST", "/api/email/connect", {"provider": provider, "email": email, "password": password, **k})
+        saved = lambda: {k: v for k, v in c("GET", "/api/settings")[1].items() if "smtp" in k}
+        before = saved()
+        n = f"{c.name}: connect"
+        for args, text in ((("nope",), "Choose your"), (("zoho", "me"), "valid e-mail"), (("zoho", "me@shop.my", ""), "Enter the password"),
+                           (("microsoft", "me@hotmail.com"), "no longer lets"), (("zoho", "me@shop.my", "bad"), "app password made"),
+                           (("microsoft", "me@shop.my", "bad"), "Check the e-mail address"), (("titan",), "could not be reached"),
+                           (("hostinger", "me@shop.my", "abcdefgh"), "security certificate of 127.0.0.1")):
+            code, x = go(*args)
+            ok(code == 400 and text in str(x), f"{n} {args} {x}")
+        srv.answer = "535 5.7.139 Authentication unsuccessful, SmtpClientAuthentication is disabled"
+        ok("Authenticated SMTP" in str(go("microsoft", "me@shop.my", "bad")[1]), f"{n} switched off at Microsoft")
+        srv.answer = "535 5.7.8 Authentication failed"
+        ok(saved() == before and not srv.mails, f"{n}: nothing saved or sent when it fails")
+        srv.logins.clear()
+        go("microsoft", "me@shop.my", "bad")
+        ok(len(srv.logins) == 1, f"{n}: a wrong password is tried once {srv.logins}")
+        code, x = go("gmail", from_name="Kedai 陈")
+        ok(code == 200 and (x["smtp_host"], x["smtp_port"], x["smtp_user"], x["has_smtp_pass"], x["smtp_from_name"]) == ("localhost", str(srv.port), "me@shop.my", True, "Kedai 陈"), f"{n} {code} {x}")
+        ok(len(srv.mails) == 1 and "me@shop.my" in srv.mails[0] and "smtp_pass" not in x and "abcdefgh" not in json.dumps(x), f"{n}: test e-mail")
+        ok(go("gmail", password="")[0] == 200, f"{n}: again with the saved password")
+        ok(c("POST", "/api/email/test", {"to": "a@b.my"})[0] == 200 and len(srv.mails) == 3, f"{n}: later e-mails")
+        srv.mails.clear()
+
+
 def main():
     targets = [("sqlite", None)]
     for i, server in enumerate(os.environ.get("EAZY_TEST_MYSQL", "").split()):
@@ -422,6 +545,7 @@ def main():
             scenario(desk, web)
             if server := mysql or next((m for _, m in every if m), None):
                 crater(desk, web, server)
+            connect_mail(web)
             security(web)
             log = open(os.path.join(tmp, web.base.split(":")[2].split("/")[0] + ".log"), "rb").read().decode("utf-8", "replace")
             noise = [x for x in log.splitlines() if re.search(r"PHP |Eazy Invoice|Warning|Deprecated|Notice", x) and "Development Server" not in x]
