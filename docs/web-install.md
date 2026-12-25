@@ -6,6 +6,21 @@ You need web hosting with **PHP 8.1 or newer**. No database to create and no com
 
 First download [eazy-invoice-web.zip](https://github.com/eazymy/eazyinvoice/releases/latest).
 
+## With a server terminal: one command
+
+1. In aaPanel, **Website → Add site**: make an empty site (PHP 8.1 or newer, no database) and install **SSL**.
+2. Paste this in aaPanel's **Terminal**, with your own website folder at the end:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/eazymy/eazyinvoice/main/install-web.sh | bash -s -- /www/wwwroot/your-domain
+```
+
+3. Open your domain, choose a password, fill in your business details. Done.
+
+Running the same command again updates the program; your data is not touched. If the folder holds another website, it stops and changes nothing.
+
+No terminal? Upload it like this:
+
 ## cPanel
 
 1. Open **File Manager** and go to `public_html` (or the folder of your subdomain).

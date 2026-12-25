@@ -6,6 +6,21 @@
 
 先下载 [eazy-invoice-web.zip](https://github.com/eazymy/eazyinvoice/releases/latest)。
 
+## 有服务器 Terminal：一条命令
+
+1. 先在 aaPanel 的 **Website → Add site** 建一个空网站（PHP 选 8.1 以上，数据库选不创建），并装好 **SSL**。
+2. 在 aaPanel 的 **Terminal** 贴上这条命令，把最后的文件夹换成你的网站文件夹：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/eazymy/eazyinvoice/main/install-web.sh | bash -s -- /www/wwwroot/你的域名
+```
+
+3. 浏览器打开你的域名，设一个密码，填公司资料，完成。
+
+以后再运行同一条命令就是更新，资料不会动。文件夹里如果已经有别的网站，它会停下来，不会覆盖。
+
+没有 Terminal 的话，照下面的方法上传就好。
+
 ## cPanel
 
 1. 打开 **File Manager**，进入 `public_html`（或你的子域名文件夹）。

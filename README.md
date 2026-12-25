@@ -53,6 +53,7 @@ making the first invoice a minute later. A short checklist on the dashboard show
 Both have the same screens and features, and a backup made in one can be restored in the other.
 
 **Web version:** download `eazy-invoice-web.zip` from the [latest release](https://github.com/eazymy/eazyinvoice/releases/latest)
+(or use one command on your own server)
 and follow the [installation guide](docs/web-install.md) ([中文安装说明](docs/web-install.zh.md)).
 
 ## Get started with the Windows app
