@@ -6,17 +6,29 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
-## Next
+## 2.5.1
 
+- The web version now fits a phone. The main pages are in a bar at the bottom, and "More" opens the rest, including switching company, logging out and checking for updates, which could not be reached on a phone before.
+- Invoices, quotations, customers and items show as cards on a phone, so there is no sideways scrolling. The invoice editor, reports, windows and menus no longer run off the screen.
+- On a computer, a very long customer name no longer pushes the status out of the invoice list.
 - A new version now pops up within minutes of opening the app, not up to 6 hours later.
+- Two lines in the reports that were still in English are now translated.
 
 ### 中文
 
+- 网页版现在适合手机使用。主要页面放在底部，其余的在"更多"里，包括之前手机上找不到的切换公司、登出和检查更新。
+- 发票、报价单、客户和商品在手机上改成卡片显示，不用左右滑。开发票、报表、弹窗和菜单不会再超出屏幕。
+- 电脑上，客户名字很长时，发票列表的状态栏不会再被挤出去。
 - 有新版本时，打开后几分钟内就会弹窗提醒，不用再等最多 6 小时。
+- 报表里两句还是英文的文字已翻译。
 
 ### Bahasa Melayu
 
+- Versi web kini sesuai untuk telefon. Halaman utama ada di bar bawah, dan "Lagi" membuka yang lain, termasuk tukar syarikat, log keluar dan semak kemas kini yang sebelum ini tidak dapat dicapai di telefon.
+- Invois, sebut harga, pelanggan dan item dipaparkan sebagai kad di telefon, tanpa perlu tatal ke sisi. Borang invois, laporan, tetingkap dan menu tidak lagi terkeluar dari skrin.
+- Di komputer, nama pelanggan yang sangat panjang tidak lagi menolak status keluar dari senarai invois.
 - Versi baharu kini dipaparkan dalam beberapa minit selepas aplikasi dibuka, bukan sehingga 6 jam kemudian.
+- Dua baris dalam laporan yang masih dalam bahasa Inggeris telah diterjemahkan.
 
 ## 2.5.0
 

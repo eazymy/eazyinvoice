@@ -36,7 +36,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -3710,7 +3710,7 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .co-menu button .av,.co-row .av,.lock-cos .av{width:28px;height:28px;border-radius:8px;background:var(--line-2);display:grid;place-items:center;font-weight:700;font-size:11px;color:var(--muted);overflow:hidden;flex-shrink:0}
 .co-menu button .av img,.co-row .av img,.lock-cos .av img{width:100%;height:100%;object-fit:contain;background:#fff}
 .co-menu button.on{background:var(--accent-soft)}
-.co-menu button>svg:last-child{margin-left:auto;color:var(--accent)}
+.co-menu button>.co-n+svg{margin-left:auto;color:var(--accent)}
 .co-n{display:flex;flex-direction:column;min-width:0;flex:1}
 .co-n b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .co-n small{color:var(--muted);font-size:11.5px;display:flex;align-items:center;gap:3px}
@@ -3817,7 +3817,7 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .donut .lg{flex:1;min-width:170px;display:flex;flex-direction:column;gap:9px}
 .donut .lg div{display:flex;align-items:center;gap:9px;font-size:13.5px}
 .donut .lg i{width:10px;height:10px;border-radius:3px;flex-shrink:0}
-.donut .lg b{margin-left:auto;font-weight:600}
+.donut .lg b{white-space:nowrap;margin-left:auto;font-weight:600}
 .grid-eq{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:16px}
 @media (max-width:1100px){.grid-eq{grid-template-columns:1fr}}
 .bar-col{flex:1;display:flex;flex-direction:column;align-items:center;gap:8px;height:100%}
@@ -3899,7 +3899,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .pay .pm{font-size:12px;color:var(--muted)}
 .todo{cursor:pointer;border-radius:10px;margin:0 -8px;padding:10px 8px}.todo:hover{background:var(--line-2)}
 .todo .tn{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.todo .btn{flex-shrink:0}
-.todo .why.overdue{color:var(--red);font-weight:600}.todo .why.due,.todo .why.quote{color:var(--amber);font-weight:600}
+.todo .pm span{white-space:nowrap}.todo .why.overdue{color:var(--red);font-weight:600}.todo .why.due,.todo .why.quote{color:var(--amber);font-weight:600}
 .menu-wrap{position:relative}
 .menu{position:absolute;right:0;top:calc(100% + 6px);background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow-lg);padding:6px;min-width:210px;z-index:30;display:none}
 .menu.open{display:block;animation:pop .14s ease-out}
@@ -3984,11 +3984,6 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .set-sec .desc{color:var(--muted);font-size:13px;margin-top:3px}
 
 @media (max-width:1100px){.stats{grid-template-columns:repeat(2,1fr)}.grid2,.view{grid-template-columns:1fr}.set-grid{grid-template-columns:1fr}.set-nav{display:none}}
-@media (max-width:860px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;align-items:center}
-  .side .logo{padding:4px 10px}.nav{display:flex;gap:2px;flex-wrap:wrap}.nav .sec,.side-foot{display:none}
-  .top,.content{padding-left:16px;padding-right:16px}.c2,.c3,.c4{grid-template-columns:1fr}.span2{grid-column:auto}
-  .ob-card{grid-template-columns:1fr}.ob-side{display:none}.ob-main{padding:30px 22px}.search input{width:100%}
-  .sticky-bar{margin:22px -16px -60px;padding:14px 16px}}
 @media print{body *{visibility:hidden}}
 
 .lang-pick{display:flex;gap:6px;background:var(--line-2);padding:4px;border-radius:12px;align-self:flex-start;margin:-14px 0 6px}
@@ -4085,6 +4080,87 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .upd-card b{display:block;font-size:13px;color:var(--ink)}
 .upd-card span{display:block;font-size:12px;color:var(--muted)}
 .notes-box{white-space:pre-line;background:var(--line-2);border-radius:10px;padding:12px 14px;font-size:13px;max-height:220px;overflow:auto;color:var(--ink-2)}
+/* desktop: long names are cut in the lists instead of stretching the table */
+.tbl .cut{display:block;max-width:clamp(150px,15vw,280px);overflow:hidden;text-overflow:ellipsis}
+@media (min-width:861px) and (max-width:1400px){.tbl th,.tbl td{padding-left:13px;padding-right:13px}}
+.ml,.m-only,.tabbar,.scrim{display:none}
+/* phones and narrow windows: tab bar at the bottom, the side bar becomes a drawer, tables become cards */
+@media (max-width:860px){
+  .app{--tab:62px;grid-template-columns:minmax(0,1fr)}.app.focus{--tab:0px}
+  .ml{display:inline}.m-only{display:inline-flex}
+  .side{position:fixed;top:0;bottom:0;left:0;width:284px;max-width:86vw;height:auto;z-index:90;overflow-y:auto;overscroll-behavior:contain;transform:translateX(-102%);visibility:hidden;transition:transform .2s ease-out,visibility .2s}
+  .app.drawer .side{transform:none;visibility:visible;box-shadow:var(--shadow-lg)}
+  .app.drawer .scrim{display:block;position:fixed;inset:0;background:rgba(15,23,42,.38);z-index:80;animation:fade .15s}
+  .nav a{padding:12px}.side .btn.sm{height:40px}.side .ver-link{padding:11px 7px}
+  .tabbar{display:flex;position:fixed;left:0;right:0;bottom:0;height:62px;background:#fff;border-top:1px solid var(--line);z-index:40}
+  .app.focus .tabbar{display:none}
+  .tabbar>*{display:flex;flex:1 1 auto;flex-direction:column;align-items:center;justify-content:center;gap:4px;border:0;background:none;padding:0 2px;min-width:0;color:var(--muted);font:inherit;font-size:11px;font-weight:600;cursor:pointer;position:relative}
+  .tabbar span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .tabbar .on{color:var(--accent)}
+  .tabbar .dot::after{content:"";position:absolute;top:9px;left:calc(50% + 9px);width:8px;height:8px;border-radius:50%;background:var(--red);border:1.5px solid #fff}
+  .top{padding:18px 16px 0;gap:10px}.top .btn{padding:0 12px}.top h1{font-size:22px;overflow-wrap:anywhere}.top>div:first-child{min-width:0}
+  .content{padding:16px 16px calc(24px + var(--tab))}
+  .stats,.c4{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+  .grid2,.grid-eq,.view,.c2,.c3,.set-grid{grid-template-columns:minmax(0,1fr)}.span2{grid-column:1/-1}
+  .f,.row>*,.grid2>*,.grid-eq>*,.view>*{min-width:0}.row>div:empty{display:none}
+  .btn{height:42px}.btn.sm{height:36px}.icon-btn{width:40px;height:40px}
+  .in{height:44px}input.in,select.in,textarea.in{font-size:16px}  /* under 16px an iPhone zooms the page */
+  input[type=date].in,input[type=month].in{padding:0 9px;-webkit-appearance:none;appearance:none}
+  textarea[name=env]{font-size:16px !important}
+  .linkish{min-height:36px}.btn[data-preset]{height:36px !important}
+  /* document page: buttons in full rows, "more" opens as a sheet above the tab bar */
+  .actions:has(.menu-wrap){width:100%}
+  .actions:has(.menu-wrap)>.btn{flex:1 1 auto}.actions:has(.menu-wrap)>.btn{padding:0 12px}
+  .actions>#sendBtn,.actions>#payBtn,.actions>#convBtn,.actions:has(.menu-wrap)>.btn.primary{order:1}
+  .actions .menu{position:fixed;left:12px;right:12px;top:auto;bottom:calc(var(--tab) + 12px);max-height:70vh;overflow:auto;z-index:95;padding:8px;border-radius:16px;box-shadow:0 0 0 100vmax rgba(15,23,42,.38)}
+  .menu button{padding:13px 12px;font-size:15px}
+  .sheet-wrap{padding:10px}
+  /* numbers */
+  .stat{padding:14px}.stat .k{font-size:12.5px;line-height:1.25}.stat .k i{flex-shrink:0}.stat .v{font-size:18px;overflow-wrap:anywhere}
+  .card-h{padding:16px 16px 0}.card-b{padding:16px}
+  .chart{gap:6px;padding:10px 0 0}.legend{flex-shrink:0}.pay .icon-btn{width:36px}
+  .guide .g-item{flex-wrap:wrap}.guide .g-txt{flex:1 1 calc(100% - 60px)}.guide .g-item .btn{margin-left:41px}
+  .guide .g-prog{display:none}.guide .g-head{justify-content:space-between}
+  /* lists */
+  .toolbar{padding:12px}.toolbar>*{width:100%}.search input{width:100%}
+  .tabs{overflow-x:auto;scrollbar-width:none}.tabs button{flex:1 0 auto;padding:7px 8px;min-height:36px}.tabs button .n{display:block;margin:0;line-height:1.2}
+  .rbar>*{max-width:100%}.rbar .tabs{width:100%}.rpick .in{height:42px;min-width:0;flex:0 1 auto}.rpick:has(#rFrom){flex-wrap:wrap}.rpick #rFrom,.rpick #rTo{flex:1 1 40%;width:40%;padding:0 7px}.rpick #rFrom+span{display:none}.rpick:has(#rFrom) .btn{flex:1 1 28%;padding:0 2px}
+  .tbl,.tbl tbody{display:block}.tbl thead{display:none}
+  .tbl tr{display:grid;gap:4px 12px;padding:13px 16px;border-bottom:1px solid var(--line-2);align-items:center}
+  .tbl tbody tr:last-child{border-bottom:0}
+  .tbl td{display:block;padding:0;border:0;min-width:0;overflow:hidden;text-overflow:ellipsis}
+  .tbl .cut{max-width:none}
+  .t-doc tr,.t-cust tr{grid-template-columns:minmax(0,1fr) auto}
+  .t-doc tr{grid-template-areas:"name amt" "no st" "due bal"}
+  .t-doc .c-no{grid-area:no;font-weight:500;font-size:12.5px;color:var(--ink-2)}.t-doc .c-name{grid-area:name;font-weight:600}.t-doc .c-date{display:none}
+  .t-doc .c-due{grid-area:due;font-size:12.5px}.t-doc .c-amt{grid-area:amt}.t-doc .c-st{grid-area:st;text-align:right}
+  .t-doc .c-bal{grid-area:bal;font-size:12.5px;color:var(--amber);font-weight:600}.t-doc .c-bal.same{display:none}
+  .t-cust tr{grid-template-areas:"name out" "con con" "act act"}
+  .t-cust .c-name{grid-area:name}.t-cust .c-con{grid-area:con;padding-left:48px}.t-cust .c-con>div{overflow:hidden;text-overflow:ellipsis}
+  .t-cust .c-cnt{display:none}.t-cust .c-out{grid-area:out;align-self:start}.t-cust .c-act{grid-area:act}
+  .t-item tr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name price" "unit act"}
+  .t-item .c-name{grid-area:name;white-space:normal;overflow-wrap:anywhere}.t-item .c-unit{grid-area:unit}.t-item .c-price{grid-area:price;align-self:start}.t-item .c-act{grid-area:act}
+  /* invoice editor */
+  .ed-items,.ed-items tbody{display:block}.ed-items thead{display:none}
+  .ed-items tr.item{display:grid;grid-template-columns:84px minmax(0,1fr) minmax(88px,auto);grid-template-areas:"n n del" "d d d" "q p a";gap:8px 10px;padding:10px 0 16px;border-top:1px solid var(--line-2)}
+  .ed-items tr.item:first-child{border-top:0;padding-top:0}
+  .ed-items tr.item td{display:block;padding:0 !important;border:0;width:auto;min-width:0}
+  .ed-items .drag{grid-area:n;text-align:left;align-self:center;font-weight:700}.ed-items .c-d{grid-area:d}.ed-items .c-q{grid-area:q}.ed-items .c-p{grid-area:p}
+  .ed-items .amt{grid-area:a;text-align:right}.ed-items .amt b{display:block;line-height:44px}.ed-items .c-x{grid-area:del;text-align:right}
+  .ed-items .ml{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px}
+  .ed-items .in,.ed-items textarea.in{height:44px;font-size:16px}
+  .totals .ln .ctl .in{height:42px}.totals .ln{flex-wrap:wrap}.totals .ln>:last-child{margin-left:auto}
+  .sticky-bar{bottom:var(--tab);margin:20px -16px calc(-24px);padding:10px 12px;gap:8px}
+  .sticky-bar .btn{flex:1 1 0;white-space:normal;line-height:1.2;padding:0 8px;height:46px}.sticky-bar .btn.primary{flex-grow:1.5}
+  .sticky-bar .cancel{flex:0 0 44px;padding:0}.sticky-bar .cancel span{display:none}
+  /* windows */
+  .overlay{padding:12px;grid-template-columns:minmax(0,1fr)}.modal{justify-self:center;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px)}
+  .m-head{padding:14px 12px 2px 18px}.m-body{padding:12px 18px;overscroll-behavior:contain}.m-body>*{min-width:0;max-width:100%}.m-foot{padding:12px 18px 16px;flex-wrap:wrap}
+  .em-foot{flex-direction:column;align-items:stretch}.em-foot>span:last-child{flex-wrap:wrap}.em-foot>span:last-child .btn{flex:1 1 auto}
+  .toasts{bottom:calc(76px + env(safe-area-inset-bottom));width:max-content;max-width:calc(100vw - 24px)}
+  .ob-card{grid-template-columns:minmax(0,1fr)}.ob-side{display:none}.ob-main{padding:26px 18px}.ob-main .c2{gap:14px}.ob-nav{flex-wrap:wrap;gap:10px}.ob-nav .btn{flex:1 1 auto}
+}
+@media (max-width:350px){.stat{padding:12px}.stat .v{font-size:16px}.c4{grid-template-columns:minmax(0,1fr)}.ed-items tr.item{grid-template-columns:92px minmax(0,1fr);grid-template-areas:"n del" "d d" "q p" "a a"}.ed-items .amt b{line-height:1.4}.ed-items .amt .ml{display:none}}
 </style></head>
 <body><div id="root"><div class="loading"><span class="spin"></span></div></div><div class="toasts" id="toasts"></div>
 <script>
@@ -4281,10 +4357,13 @@ async function boot(){
     setTimeout(autoUpdateCheck,1500);
   }catch(e){ if(!(e instanceof Locked)) $('#root').innerHTML=`<div class="loading">${esc(e.message)}</div>`; }
 }
+const drawer=on=>{const a=$('.app');if(a)a.classList.toggle('drawer',on)};  // phones: the side bar slides in
+document.addEventListener('keydown',e=>{if(e.key==='Escape')drawer(false)});
 function renderShell(){
   const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['quotes','quote','Quotations'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
   $('#root').innerHTML=`<div class="app">
-  <aside class="side">
+  <div class="scrim" id="scrim"></div>
+  <aside class="side" id="side">
     <div class="logo"><div class="logo-mark">${LOGO}</div><div><b>Eazy Invoice</b><small><a href="mailto:support@eazy.my" class="made-by" data-raw title="E-mail support@eazy.my">Made by eazy.my</a></small></div></div>
     <nav class="nav">${nav.map(n=>`<a href="#/${n[0]}" data-nav="${n[0]}">${ic(n[1])}<span>${n[2]}</span></a>`).join('')}
       <div class="sec">Workspace</div><a href="#/settings" data-nav="settings">${ic('gear')}<span>Settings</span></a></nav>
@@ -4300,7 +4379,10 @@ function renderShell(){
       <button class="ver-link" id="verBtn">${ic('refresh',13)}<span>v${esc(S.version)} · Check for updates</span></button>
     </div>
   </aside>
-  <main class="main" id="main"></main></div>`;
+  <main class="main" id="main"></main>
+  <nav class="tabbar">${nav.slice(0,4).map(n=>`<a href="#/${n[0]}" data-nav="${n[0]}">${ic(n[1],21)}<span>${n[2]}</span></a>`).join('')}<button id="tabMore">${ic('more',21)}<span>More</span></button></nav></div>`;
+  $('#tabMore').onclick=()=>drawer(!$('.app').classList.contains('drawer'));$('#scrim').onclick=()=>drawer(false);
+  $('#side').addEventListener('click',e=>{if(e.target.closest('a,.ver-link,.upd-card,#quitBtn,[data-manage]'))drawer(false)});
   showUpdBadge();
   $('#bizBtn').onclick=e=>{e.stopPropagation();openCoMenu()};
   $('#verBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
@@ -4394,6 +4476,8 @@ async function route(){
   const p=h.split('?')[0].split('/');
   const qs=new URLSearchParams(h.split('?')[1]||'');
   $$('[data-nav]').forEach(a=>a.classList.toggle('on',a.dataset.nav===p[0]));
+  $('#tabMore').classList.toggle('on',['items','reports','settings'].includes(p[0]));drawer(false);
+  $('.app').classList.toggle('focus',p[1]==='new'||p[2]==='edit');  // phones: only the save bar while editing
   $('#main').innerHTML='<div class="loading"><span class="spin"></span></div>';
   window.scrollTo(0,0);
   try{
@@ -4511,9 +4595,9 @@ function payInfoModal(){
       S=await api('PUT','/api/settings',f);toast('Payment details saved');route()}});
 }
 function invTable(rows){
-  return `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th class="r">Amount</th><th class="r">Balance</th><th>Status</th></tr></thead><tbody>
-  ${rows.map(i=>`<tr class="click" data-go="#/invoices/${i.id}"><td class="strong">${esc(i.number)}</td><td>${esc(i.customer_name)}</td><td class="muted">${fmtDate(i.issue_date)}</td><td class="muted">${fmtDate(i.due_date)}</td>
-   <td class="r strong">${money(i.total)}</td><td class="r">${money(i.balance)}</td><td>${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="tbl-wrap"><table class="tbl t-doc"><thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th class="r">Amount</th><th class="r">Balance</th><th>Status</th></tr></thead><tbody>
+  ${rows.map(i=>`<tr class="click" data-go="#/invoices/${i.id}"><td class="strong c-no">${esc(i.number)}</td><td class="c-name"><span class="cut">${esc(i.customer_name)}</span></td><td class="muted c-date">${fmtDate(i.issue_date)}</td><td class="muted c-due"><span class="ml">Due</span> ${fmtDate(i.due_date)}</td>
+   <td class="r strong c-amt">${money(i.total)}</td><td class="r c-bal ${i.display_status!=='void'&&i.balance>0&&i.balance<i.total?'':'same'}"><span class="ml">Balance</span> ${money(i.balance)}</td><td class="c-st">${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 function bindRows(){$$('[data-go]').forEach(r=>r.onclick=()=>location.hash=r.dataset.go)}
 
@@ -4584,7 +4668,7 @@ async function pgEditor(id,qs,kind){
       <div class="ln grand"><span>Total</span><span id="tTot"></span></div>
     </div></div>
   </div>
-  <div class="sticky-bar"><a class="btn ghost" href="${id?home+'/'+id:home}">Cancel</a>
+  <div class="sticky-bar"><a class="btn ghost cancel" href="${id?home+'/'+id:home}" title="Cancel"><i class="m-only">${ic('x',19)}</i><span>Cancel</span></a>
     ${inv.status==='draft'?`<button class="btn" id="saveDraft">Save as draft</button><button class="btn primary" id="saveSend">${ic('send',15)} Save &amp; mark as sent</button>`
       :`<button class="btn primary" id="saveDraft">${ic('check',16)} Save changes</button>`}</div>`,
   `<a href="${home}">${Q?'Quotations':'Invoices'}</a>${ic('right',13)}<span>${id?esc(inv.number):'New'}</span>`);
@@ -4606,12 +4690,12 @@ async function pgEditor(id,qs,kind){
   };
   const drawRows=()=>{
     $('#rows').innerHTML=items.map((it,i)=>`<tr class="item"><td class="drag">${i+1}</td>
-      <td><input class="in" data-i="${i}" data-k="description" value="${esc(it.description)}" list="prodList" placeholder="Item or service">
+      <td class="c-d"><input class="in" data-i="${i}" data-k="description" value="${esc(it.description)}" list="prodList" placeholder="Item or service">
         <textarea class="in" data-i="${i}" data-k="details" placeholder="Details (optional)" rows="1" style="margin-top:6px">${esc(it.details)}</textarea></td>
-      <td><input class="in" data-i="${i}" data-k="qty" value="${esc(it.qty)}" inputmode="decimal"></td>
-      <td><input class="in" data-i="${i}" data-k="price" value="${esc(it.price)}" inputmode="decimal"></td>
-      <td class="amt" id="amt${i}"></td>
-      <td><button class="icon-btn del" data-del="${i}" title="Remove">${ic('trash',16)}</button></td></tr>`).join('');
+      <td class="c-q"><span class="ml">Qty</span><input class="in" data-i="${i}" data-k="qty" value="${esc(it.qty)}" inputmode="decimal"></td>
+      <td class="c-p"><span class="ml">Price</span><input class="in" data-i="${i}" data-k="price" value="${esc(it.price)}" inputmode="decimal"></td>
+      <td class="amt"><span class="ml">Amount</span><b id="amt${i}"></b></td>
+      <td class="c-x"><button class="icon-btn del" data-del="${i}" title="Remove">${ic('trash',16)}</button></td></tr>`).join('');
     $$('#rows [data-k]').forEach(el=>{
       el.oninput=()=>{items[el.dataset.i][el.dataset.k]=el.value;
         if(el.dataset.k==='description'){const p=products.find(p=>p.name===el.value);if(p){const i=el.dataset.i,it=items[i];it.price=fromCents(p.price);it.class_code=p.class_code||'';if(!it.details)it.details=p.description||'';drawRows();const qn=$(`[data-i="${i}"][data-k=qty]`);qn.focus();qn.select();return}}
@@ -4690,7 +4774,7 @@ async function pgView(id,qs){
   `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${esc(inv.number)}</span>`);
 
   const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
-  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-52;const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
+  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-2*parseFloat(getComputedStyle(wrap).paddingLeft);const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
     let h=1123;try{h=Math.max(1123,frame.contentDocument.documentElement.scrollHeight)}catch(e){}frame.style.height=h+'px';sc.style.height=(h*s)+'px';sc.style.width=(794*s)+'px'};
   const ro=new ResizeObserver(fit);ro.observe(wrap);frame.onload=fit;
   $('#printBtn').onclick=()=>{
@@ -4803,9 +4887,9 @@ async function sendModal({title,share,pdf,email,after}){
 /* ------------------------------------------------------------------ quotations */
 // A quotation is sent before the work. When the customer agrees, "Convert to invoice" copies it into a new draft invoice.
 function quoteTable(rows){
-  return `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Quotation</th><th>Customer</th><th>Date</th><th>Valid until</th><th class="r">Amount</th><th>Status</th></tr></thead><tbody>
-  ${rows.map(i=>`<tr class="click" data-go="#/quotes/${i.id}"><td class="strong">${esc(i.number)}</td><td>${esc(i.customer_name)}</td><td class="muted">${fmtDate(i.issue_date)}</td><td class="muted">${fmtDate(i.valid_until)}</td>
-   <td class="r strong">${money(i.total)}</td><td>${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="tbl-wrap"><table class="tbl t-doc"><thead><tr><th>Quotation</th><th>Customer</th><th>Date</th><th>Valid until</th><th class="r">Amount</th><th>Status</th></tr></thead><tbody>
+  ${rows.map(i=>`<tr class="click" data-go="#/quotes/${i.id}"><td class="strong c-no">${esc(i.number)}</td><td class="c-name"><span class="cut">${esc(i.customer_name)}</span></td><td class="muted c-date">${fmtDate(i.issue_date)}</td><td class="muted c-due"><span class="ml">Valid until</span> ${fmtDate(i.valid_until)}</td>
+   <td class="r strong c-amt">${money(i.total)}</td><td class="c-st">${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 async function pgQuotes(qs){
   const all=await api('GET','/api/quotes');
@@ -4865,7 +4949,7 @@ async function pgQuoteView(id){
   `<a href="#/quotes">Quotations</a>${ic('right',13)}<span>${esc(qt.number)}</span>`);
 
   const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
-  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-52;const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
+  const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-2*parseFloat(getComputedStyle(wrap).paddingLeft);const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
     let h=1123;try{h=Math.max(1123,frame.contentDocument.documentElement.scrollHeight)}catch(e){}frame.style.height=h+'px';sc.style.height=(h*s)+'px';sc.style.width=(794*s)+'px'};
   const ro=new ResizeObserver(fit);ro.observe(wrap);frame.onload=fit;
   $('#printBtn').onclick=()=>{
@@ -4942,12 +5026,12 @@ async function pgCustomers(){
     const ql=q.toLowerCase();const rows=list.filter(c=>!ql||[c.name,c.company,c.email,c.phone].join(' ').toLowerCase().includes(ql));
     $('#list').innerHTML=!list.length?emptyState('users','No customers yet','Add the people and businesses you bill. Their details are filled in automatically on each invoice.',`<button class="btn primary" id="addC2">${ic('plus',16)} Add your first customer</button>`)
      :!rows.length?emptyState('search','Nothing found','Try another search term.'):
-     `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:250px"></th></tr></thead><tbody>
-     ${rows.map(c=>`<tr><td><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
-       <div><div class="strong">${esc(c.name)}</div><div class="muted" style="font-size:12.5px">${esc(c.company||'')}</div></div></div></td>
-       <td><div>${esc(c.email||'—')}</div><div class="muted" style="font-size:12.5px">${esc(c.phone||'')}</div></td>
-       <td class="r">${c.invoice_count}</td><td class="r strong" style="${c.outstanding?'color:var(--amber)':''}">${money(c.outstanding)}</td>
-       <td class="r" style="white-space:nowrap">${c.outstanding?`<button class="btn sm" data-soa="${c.id}" title="Send this customer a list of their unpaid invoices">${ic('send',13)} Statement</button>`:''}<a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
+     `<div class="tbl-wrap"><table class="tbl t-cust"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:250px"></th></tr></thead><tbody>
+     ${rows.map(c=>`<tr><td class="c-name"><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;flex-shrink:0;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
+       <div style="min-width:0"><div class="strong cut">${esc(c.name)}</div><div class="muted cut" style="font-size:12.5px">${esc(c.company||'')}</div></div></div></td>
+       <td class="c-con"><div class="cut">${esc(c.email||'—')}</div><div class="muted" style="font-size:12.5px">${esc(c.phone||'')}</div></td>
+       <td class="r c-cnt">${c.invoice_count}</td><td class="r strong c-out" style="${c.outstanding?'color:var(--amber)':''}">${money(c.outstanding)}</td>
+       <td class="r c-act" style="white-space:nowrap">${c.outstanding?`<button class="btn sm" data-soa="${c.id}" title="Send this customer a list of their unpaid invoices">${ic('send',13)} Statement</button>`:''}<a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
     const a2=$('#addC2');if(a2)a2.onclick=()=>customerModal(null,()=>route());
     $$('[data-edit]').forEach(b=>b.onclick=()=>customerModal(list.find(c=>c.id==b.dataset.edit),()=>route()));
     $$('[data-soa]').forEach(b=>b.onclick=()=>{const c=list.find(c=>c.id==b.dataset.soa);
@@ -5111,9 +5195,9 @@ function productModal(p){
 async function pgItems(){
   const list=await api('GET','/api/products');
   page('Items',`<button class="btn primary" id="addP">${ic('plus',16)} New item</button>`,`<div class="card">${!list.length?emptyState('box','No saved items yet','Save the products and services you sell often, then pick them while creating an invoice.',`<button class="btn primary" id="addP2">${ic('plus',16)} Add your first item</button>`):
-   `<div class="tbl-wrap"><table class="tbl"><thead><tr><th>Item</th><th>Unit</th><th class="r">Price</th><th class="r" style="width:110px"></th></tr></thead><tbody>
-   ${list.map(p=>`<tr><td><div class="strong">${esc(p.name)}</div><div class="muted" style="font-size:12.5px;white-space:pre-line">${esc(p.description)}</div></td><td class="muted">${esc(p.unit||'—')}</td><td class="r strong">${money(p.price)}</td>
-   <td class="r"><button class="icon-btn" data-edit="${p.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${p.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`}</div>`);
+   `<div class="tbl-wrap"><table class="tbl t-item"><thead><tr><th>Item</th><th>Unit</th><th class="r">Price</th><th class="r" style="width:110px"></th></tr></thead><tbody>
+   ${list.map(p=>`<tr><td class="c-name"><div class="strong">${esc(p.name)}</div><div class="muted" style="font-size:12.5px;white-space:pre-line">${esc(p.description)}</div></td><td class="muted c-unit">${esc(p.unit||'—')}</td><td class="r strong c-price">${money(p.price)}</td>
+   <td class="r c-act"><button class="icon-btn" data-edit="${p.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${p.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`}</div>`);
   [$('#addP'),$('#addP2')].forEach(b=>b&&(b.onclick=()=>productModal()));
   $$('[data-edit]').forEach(b=>b.onclick=()=>productModal(list.find(p=>p.id==b.dataset.edit)));
   $$('[data-del]').forEach(b=>b.onclick=async()=>{if(!await confirmBox('Delete item?','Existing invoices are not affected.'))return;
@@ -5280,7 +5364,7 @@ function showUpdBadge(){
   const el=document.createElement('button');el.id='updCard';el.className='upd-card';
   el.innerHTML=`${ic('refresh',16)}<div><b>Update available</b><span>Version ${esc(updInfo.latest)} — click to install</span></div>`;
   el.onclick=()=>updateModal(updInfo);
-  $('.side-foot').prepend(el);
+  $('.side-foot').prepend(el);$('#tabMore').classList.add('dot');
 }
 function updateModal(u){
   modal({title:`Eazy Invoice ${u.latest} is available`,ok:u.can_install?`${ic('refresh',15)} Update now`:`${ic('download',15)} Download`,cancel:'Later',body:`
@@ -5947,6 +6031,7 @@ Object.assign(TR.ms,{
 "From invoices issued in this period": "Daripada invois yang dikeluarkan dalam tempoh ini",
 "Payments dated in this period": "Bayaran bertarikh dalam tempoh ini",
 "New vs previous period": "Baharu vs tempoh sebelumnya",
+"Unpaid (not due)": "Belum dibayar (belum tamat)",
 "No change vs previous period": "Tiada perubahan berbanding tempoh sebelumnya",
 "Same as previous period": "Sama seperti tempoh sebelumnya",
 "Invoice status": "Status invois",
@@ -6477,7 +6562,8 @@ Object.assign(TR.zh,{
 "Drafts and void invoices are not counted": "不计草稿和作废发票",
 "From invoices issued in this period": "来自本期开出的发票",
 "Payments dated in this period": "本期日期的收款",
-"New vs previous period": "与上期相比",
+"New vs previous period": "本期新增",
+"Unpaid (not due)": "未付（未到期）",
 "No change vs previous period": "与上期持平",
 "Same as previous period": "与上期相同",
 "Invoice status": "发票状态",
@@ -6665,8 +6751,8 @@ TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
 [/^Load your data from$/,"从这个文件载入资料："]);
 Object.assign(TR.ms,{"Switch company": "Tukar syarikat", "Your companies": "Syarikat anda", "New company": "Syarikat baharu", "Add a company": "Tambah syarikat", "Manage companies": "Urus syarikat", "Companies": "Syarikat", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "Setiap syarikat ada invois, pelanggan, penomboran dan tetapan sendiri. Tukar dari sudut kiri bawah.", "Open now": "Sedang dibuka", "Open": "Buka", "Delete company": "Padam syarikat", "Only one company. Add another to switch between them from the bottom-left corner.": "Hanya satu syarikat. Tambah satu lagi untuk bertukar antara syarikat dari sudut kiri bawah.", "Delete this company?": "Padam syarikat ini?", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "Semua invois, pelanggan, item dan tetapannya akan dibuang daripada Eazy Invoice. Satu salinan fail data disimpan dalam folder deleted-companies.", "Type the company name to delete": "Taip nama syarikat untuk memadam", "To confirm, type the company name below:": "Untuk mengesahkan, taip nama syarikat di bawah:", "Company name": "Nama syarikat", "That company's password": "Kata laluan syarikat itu", "This company is protected by a password.": "Syarikat ini dilindungi kata laluan.", "The company name does not match. Type it exactly as shown.": "Nama syarikat tidak sepadan. Taip tepat seperti yang ditunjukkan.", "Wrong password for that company.": "Kata laluan salah untuk syarikat itu.", "Open another company first. The company you are using cannot be deleted.": "Buka syarikat lain dahulu. Syarikat yang sedang digunakan tidak boleh dipadam.", "This is your only company.": "Ini satu-satunya syarikat anda.", "That company was not found.": "Syarikat itu tidak dijumpai.", "Open another company": "Buka syarikat lain", "Add a new company": "Tambah syarikat baharu", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "Ia ada invois, pelanggan, penomboran dan tetapan sendiri. Mulakan dengan namanya — yang lain boleh kemudian.", "Password protected": "Dilindungi kata laluan"});
 Object.assign(TR.zh,{"Switch company": "切换公司", "Your companies": "你的公司", "New company": "新公司", "Add a company": "添加公司", "Manage companies": "管理公司", "Companies": "公司", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "每家公司有自己的发票、客户、编号和设置。在左下角切换。", "Open now": "使用中", "Open": "打开", "Delete company": "删除公司", "Only one company. Add another to switch between them from the bottom-left corner.": "目前只有一家公司。添加另一家后，就能在左下角切换。", "Delete this company?": "删除这家公司？", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "它的所有发票、客户、商品和设置都会从 Eazy Invoice 移除。资料文件会另存一份在 deleted-companies 文件夹里。", "Type the company name to delete": "输入公司名称来删除", "To confirm, type the company name below:": "请在下面输入公司名称来确认：", "Company name": "公司名称", "That company's password": "这家公司的密码", "This company is protected by a password.": "这家公司设了密码。", "The company name does not match. Type it exactly as shown.": "公司名称不一致，请照上面显示的输入。", "Wrong password for that company.": "这家公司的密码不对。", "Open another company first. The company you are using cannot be deleted.": "请先打开另一家公司。正在使用的公司不能删除。", "This is your only company.": "这是你唯一的公司。", "That company was not found.": "找不到这家公司。", "Open another company": "打开另一家公司", "Add a new company": "添加新公司", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "它会有自己的发票、客户、编号和设置。先填公司名称，其他的以后再补。", "Password protected": "已设密码"});
-TRX.ms.push([/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^v(\d\S*) · Check for updates$/,"v$1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
-TRX.zh.push([/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^v(\d\S*) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
+TRX.ms.push([/^([▲▼]) (\d+)% vs previous period$/,"$1 $2% berbanding tempoh sebelumnya"],[/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^v(\d\S*) · Check for updates$/,"v$1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
+TRX.zh.push([/^([▲▼]) (\d+)% vs previous period$/,"比上期 $1 $2%"],[/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^v(\d\S*) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
 Object.assign(TR.ms,{"This is the company you are using. Eazy Invoice opens your other company first.": "Ini syarikat yang sedang digunakan. Eazy Invoice akan membuka syarikat lain dahulu.", "This is your only company. Eazy Invoice then starts with the set-up screen.": "Ini satu-satunya syarikat anda. Eazy Invoice kemudian bermula dengan skrin persediaan.", "Shortcut added to the desktop": "Pintasan ditambah ke desktop", "On the desktop": "Di desktop", "Reset Eazy Invoice?": "Set semula Eazy Invoice?", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice bermula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies — tiada yang dipadam, dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm": "Taip RESET untuk mengesahkan", "To confirm, type RESET below.": "Untuk mengesahkan, taip RESET di bawah.", "Confirm": "Sahkan", "Reset Eazy Invoice": "Set semula Eazy Invoice", "Reset Eazy Invoice…": "Set semula Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "Mula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies (tiada yang dipadam), dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm.": "Taip RESET untuk mengesahkan.", "Desktop shortcut": "Pintasan desktop", "Add a desktop shortcut": "Tambah pintasan desktop", "Earlier data found on this computer": "Data lama dijumpai di komputer ini", "Bring a company back with all its invoices and customers, or start fresh below.": "Bawa kembali syarikat dengan semua invois dan pelanggannya, atau mula baharu di bawah.", "Bring back": "Bawa kembali", "Shortcut on the desktop": "Pintasan di desktop", "Add a shortcut to the desktop": "Tambah pintasan ke desktop", "Data can only be brought back into a new, empty company.": "Data hanya boleh dibawa kembali ke syarikat baharu yang kosong.", "That data was not found.": "Data itu tidak dijumpai.", "Desktop shortcuts can be made by the Windows app only.": "Pintasan desktop hanya boleh dibuat oleh aplikasi Windows.", "Could not make the shortcut on the desktop.": "Pintasan tidak dapat dibuat di desktop."});
 Object.assign(TR.zh,{"This is the company you are using. Eazy Invoice opens your other company first.": "这是你正在使用的公司。Eazy Invoice 会先打开你的另一家公司。", "This is your only company. Eazy Invoice then starts with the set-up screen.": "这是你唯一的公司。删除后 Eazy Invoice 会回到初始设置页面。", "Shortcut added to the desktop": "已在桌面添加快捷方式", "On the desktop": "已在桌面", "Reset Eazy Invoice?": "重置 Eazy Invoice？", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice 会像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹——资料不会被删掉，设置页面会询问你要不要导入回来。", "Type RESET to confirm": "输入 RESET 来确认", "To confirm, type RESET below.": "请在下面输入 RESET 来确认。", "Confirm": "确认", "Reset Eazy Invoice": "重置 Eazy Invoice", "Reset Eazy Invoice…": "重置 Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹（资料不会被删掉），设置页面会询问你要不要导入回来。", "Type RESET to confirm.": "请输入 RESET 来确认。", "Desktop shortcut": "桌面快捷方式", "Add a desktop shortcut": "添加桌面快捷方式", "Earlier data found on this computer": "在这台电脑上找到以前的资料", "Bring a company back with all its invoices and customers, or start fresh below.": "可以把公司连同发票和客户一起导入回来，或在下面重新开始。", "Bring back": "导入", "Shortcut on the desktop": "已在桌面添加快捷方式", "Add a shortcut to the desktop": "在桌面添加快捷方式", "Data can only be brought back into a new, empty company.": "资料只能导入到新的空白公司。", "That data was not found.": "找不到这份资料。", "Desktop shortcuts can be made by the Windows app only.": "只有 Windows 版可以建立桌面快捷方式。", "Could not make the shortcut on the desktop.": "无法在桌面建立快捷方式。"});
 TRX.ms.push([/^Welcome back, (.+)$/,"Selamat kembali, $1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} invois · ${b} pelanggan · disimpan ${c}${d?' · Dilindungi kata laluan':''}`]);
