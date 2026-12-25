@@ -5,6 +5,7 @@ totals, numbering, statuses, reports, messages in three languages, previews, CSV
 
 Usage:  python build-tools/build_web.py && python build-tools/test_web.py
 MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks on MySQL / MariaDB too (uses a random table prefix).
+        Several servers: separate them with a space.
 """
 import csv
 import http.cookiejar
@@ -305,14 +306,17 @@ def security(web):
 
 def main():
     targets = [("sqlite", None)]
-    if os.environ.get("EAZY_TEST_MYSQL"):
-        targets.append(("mysql", os.environ["EAZY_TEST_MYSQL"].split("|")))
+    for i, server in enumerate(os.environ.get("EAZY_TEST_MYSQL", "").split()):
+        targets.append((f"mysql{i or ''}", server.split("|")))
     if len(sys.argv) > 1:
         targets = [t for t in targets if t[0] == sys.argv[1]]
     try:
         for name, mysql in targets:
             t = time.time()
             desk, web = start_desktop(), start_web(name, mysql)
+            if mysql:
+                sql = f'$p = new PDO("mysql:host={mysql[0].replace(":", ";port=")}", "{mysql[2]}", "{mysql[3]}"); echo $p->query("SELECT VERSION()")->fetchColumn();'
+                print(f"{name}: server {subprocess.run(['php', '-r', sql], capture_output=True, text=True).stdout}")
             scenario(desk, web)
             security(web)
             log = open(os.path.join(tmp, web.base.split(":")[2].split("/")[0] + ".log"), "rb").read().decode("utf-8", "replace")

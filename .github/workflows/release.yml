@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 jobs:
-  web:  # the web version (PHP): build the zip and compare it with the desktop app, on SQLite and on MariaDB
+  web:  # the web version (PHP): build the zip and compare it with the desktop app, on SQLite, MariaDB and MySQL 8.0.36
     runs-on: ubuntu-latest
     services:
       mariadb:
@@ -24,6 +24,13 @@ jobs:
           MARIADB_DATABASE: eztest
         ports: ["3307:3306"]
         options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=20
+      mysql:
+        image: mysql:8.0.36
+        env:
+          MYSQL_ROOT_PASSWORD: test
+          MYSQL_DATABASE: eztest
+        ports: ["3308:3306"]
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -ptest" --health-interval=5s --health-timeout=5s --health-retries=20
     steps:
       - uses: actions/checkout@v4
 
@@ -41,7 +48,7 @@ jobs:
 
       - name: Compare with the desktop app
         env:
-          EAZY_TEST_MYSQL: 127.0.0.1:3307|eztest|root|test
+          EAZY_TEST_MYSQL: 127.0.0.1:3307|eztest|root|test 127.0.0.1:3308|eztest|root|test
         run: python build-tools/test_web.py
 
       - uses: actions/upload-artifact@v4
