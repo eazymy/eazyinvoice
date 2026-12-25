@@ -11,6 +11,9 @@ MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks o
 import base64
 import contextlib
 import csv
+import datetime
+import email
+import email.header
 import http.cookiejar
 import io
 import json
@@ -159,6 +162,7 @@ def scenario(desk, web):
     go("POST", "/api/onboard", {"company_name": "Kedai Maju & Söhne", "company_address": "12, Jalan 1\n50000 KL", "company_phone": "012-345 6789",
                                 "company_email": "hi@example.com", "logo": LOGO, "payment_info": "Maybank 1234", "doc_style": "bold"})
     go("POST", "/api/onboard", {"company_name": "Again"})
+    go("PUT", "/api/settings", {"online_link": "0"})  # only the web version has the page for the customer: see automation()
     for i, n in enumerate(("Ali bin Abu", "陈大文", "beta <b>Sdn Bhd</b>", "Zed'; DROP TABLE x;--")):
         go("POST", "/api/customers", {"name": n, "company": n if i % 2 else "Co", "phone": "012-1", "email": f"c{i}@example.com", "address": "a\nb", "tax_id": "C1", "id_type": "BRN"})
     go("POST", "/api/customers", {"name": ""})
@@ -480,6 +484,8 @@ app.MAIL_SERVERS['hostinger'] = {{'hosts': ['127.0.0.1'], 'ports': [{srv.port}]}
 def smtp_connect(host, port, timeout):
     return smtplib.SMTP_SSL(host, port, timeout=timeout, context=app.ssl.create_default_context())
 app.smtp_connect = smtp_connect
+app.RETRY_AFTER = 0
+app.job_loop = lambda: None  # the tests start the tasks themselves
 app.main()
 """, "--no-browser", "--port", str(port), "--data-dir", os.path.join(tmp, f"mail{port}")], port, env=env)
     desk = Client("desktop", f"http://127.0.0.1:{port}", False)
@@ -497,11 +503,17 @@ app.main()
     ok(mail.count("$port === 465 ? 'ssl' : 'tls'") == 1, "TLS choice in mail.php")
     with open(app + "/mail.php", "w", encoding="utf-8") as f:
         f.write(mail.replace("$port === 465 ? 'ssl' : 'tls'", "'ssl'"))
+    jobs = open(app + "/jobs.php", encoding="utf-8").read()
+    ok("RETRY_AFTER = 3600;" in jobs, "retry time in jobs.php")
+    with open(app + "/jobs.php", "w", encoding="utf-8") as f:
+        f.write(jobs.replace("RETRY_AFTER = 3600;", "RETRY_AFTER = 0;"))
     port = free_port()
     start(["php", "-S", f"127.0.0.1:{port}", "-t", top], port, env=env)
+    desk.dir = os.path.join(tmp, f"mail{desk.base.split(':')[2]}")
     copy = Client(web.name + "-mail", f"http://127.0.0.1:{port}/invoice", True)
     code, x = copy("POST", "/api/login", {"password": PASSWORD, "username": "Boss.陈"})
     ok(code == 200, f"log in to the copy {x}")
+    copy.dir = os.path.join(top, "invoice")
     for c in (desk, copy):
         go = lambda provider, email="me@shop.my", password="abcd efgh", **k: c("POST", "/api/email/connect", {"provider": provider, "email": email, "password": password, **k})
         saved = lambda: {k: v for k, v in c("GET", "/api/settings")[1].items() if "smtp" in k}
@@ -526,6 +538,197 @@ app.main()
         ok(go("gmail", password="")[0] == 200, f"{n}: again with the saved password")
         ok(c("POST", "/api/email/test", {"to": "a@b.my"})[0] == 200 and len(srv.mails) == 3, f"{n}: later e-mails")
         srv.mails.clear()
+    for c in (desk, copy):
+        automation(c, srv)
+    online_page(copy)
+    schedule_dates(copy)
+
+
+def run_sql(c, sql):
+    """Change the data behind the back of the app. {table} is written as in db.php."""
+    if not c.web:
+        with contextlib.closing(sqlite3.connect(os.path.join(c.dir, "eazy_invoice.db"))) as db, db:
+            db.execute(sql.replace("{", "").replace("}", ""))
+        return
+    code = """$c = require $argv[1] . '/data/config.php'; $my = $c['driver'] === 'mysql'; $m = $c['mysql'] ?? [];
+        $h = explode(':', $my ? $m['host'] : '');
+        $p = $my ? new PDO("mysql:host=$h[0];port=" . ($h[1] ?? 3306) . ";dbname=$m[name];charset=utf8mb4", $m['user'], $m['pass'])
+            : new PDO("sqlite:$argv[1]/data/$c[store]/companies/$argv[3]/eazy_invoice.db");
+        $p->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $p->exec(preg_replace('/\\{(\\w+)\\}/', ($my ? $m['prefix'] . $argv[3] . '_' : '') . '$1', $argv[2]));"""
+    res = subprocess.run(["php", "-r", code, "--", c.dir, sql, c("GET", "/api/companies")[1]["active"]], capture_output=True, text=True)
+    ok(res.returncode == 0, f"{c.name}: {sql} {res.stdout[:300]}{res.stderr[:300]}")
+
+
+def day(n):
+    return (datetime.date.today() + datetime.timedelta(days=n)).isoformat()
+
+
+def automation(c, srv):
+    """Reminders and recurring invoices, in both versions, with a real (test) mail server."""
+    n = f"{c.name}: automatic"
+    got = lambda: sorted((email.message_from_string(m)["To"], str(email.header.make_header(email.header.decode_header(email.message_from_string(m)["Subject"])))) for m in srv.mails)
+    run = lambda: (srv.mails.clear(), c("POST", "/api/jobs/run", {"now": True}))[1]
+    c("POST", "/api/onboard", {"company_name": "Kedai"})
+    c("PUT", "/api/settings", {"company_name": "Kedai", "doc_lang": "en", "invoice_prefix": "AUTO-", "next_number": "1", "number_padding": "4", "remind_hour": "0", "online_link": "0",
+                               "currency_symbol": "RM", "payment_info": "Maybank 1"})
+    ali = c("POST", "/api/customers", {"name": "Ali", "email": "ali@example.com"})[1]["id"]
+    none = c("POST", "/api/customers", {"name": "No mail"})[1]["id"]
+    item = [{"description": "Work", "qty": 1, "unit_price": 10000}]
+
+    def inv(number, due, cust=ali, status="sent", issued=-60):
+        code, x = c("POST", "/api/invoices", {"customer_id": cust, "number": number, "issue_date": day(issued), "due_date": day(due), "status": status, "items": item})
+        ok(code == 200, f"{n} invoice {x}")
+        return x["id"]
+    ids = {k: inv(*a) for k, a in {"before": ("R-1", 3), "due": ("R-2", 0), "late1": ("R-3", -7), "late2": ("R-4", -14), "old": ("R-5", -8), "very old": ("R-6", -400), "draft": ("R-7", 0, ali, "draft"),
+                                   "nomail": ("R-8", 0, none), "off": ("R-9", 0), "new": ("R-10", 0, ali, "sent", 0), "paid": ("R-11", 0), "part": ("R-12", 0), "void": ("R-13", 0)}.items()}
+    c("POST", f"/api/invoices/{ids['paid']}/payments", {"amount": 10000})
+    c("POST", f"/api/invoices/{ids['part']}/payments", {"amount": 4000})
+    c("POST", f"/api/invoices/{ids['void']}/status", {"status": "void"})
+    ok(c("POST", f"/api/invoices/{ids['off']}/reminders", {"on": False})[1]["no_reminders"] == 1, f"{n}: off for one invoice")
+    ok(run()[1] == {"made": 0, "sent": 0, "failed": 0} and not srv.mails, f"{n}: nothing happens until it is turned on")
+    c("PUT", "/api/settings", {"remind_on": "1"})
+    x = c("GET", "/api/automation")[1]
+    ok(x["here"] and x["smtp_ready"] and x["no_email"] == 1 and [(y["number"], y["stage"]) for y in x["next"] if y["date"] == day(0)]
+       == [("R-1", "before"), ("R-2", "due"), ("R-3", "late1"), ("R-4", "late2"), ("R-12", "due")], f"{n}: what comes next {x}")
+    code, x = run()
+    ok(code == 200 and x["sent"] == 5 and x["failed"] == 0, f"{n}: {x}")
+    ok(got() == [("ali@example.com", "Invoice R-12 - balance RM 60.00"), ("ali@example.com", f"Reminder: invoice R-1 is due {nice(day(3))}"),
+                 ("ali@example.com", f"Reminder: invoice R-2 is due {nice(day(0))}"), ("ali@example.com", "Reminder: invoice R-3 is overdue"),
+                 ("ali@example.com", "Reminder: invoice R-4 is overdue")], f"{n}: reminders {got()}")
+    ok(all("application/pdf" in m for m in srv.mails), f"{n}: PDF attached")
+    ok(run()[1]["sent"] == 0 and not srv.mails, f"{n}: never twice")
+    x = c("GET", f"/api/invoices/{ids['late2']}")[1]["mails"]
+    ok([(m["stage"], m["status"], m["email"]) for m in x] == [("late2", "sent", "ali@example.com")], f"{n}: shown on the invoice {x}")
+    ok(len(c("GET", "/api/automation")[1]["log"]) == 5, f"{n}: log")
+
+    # the mail server refuses: two tries, then a pause; the owner sees it; later it still goes out
+    c("PUT", "/api/settings", {"smtp_pass": "wrong"})
+    for k in range(3):
+        inv(f"F-{k}", 0)
+    ok(run()[1] == {"made": 0, "sent": 0, "failed": 2}, f"{n}: stops when the mail server refuses")
+    x = c("GET", "/api/dashboard")[1]["mail_failed"]
+    ok([y["number"] for y in x] == ["F-1", "F-0"] and "login failed" in x[0]["note"], f"{n}: failures on the dashboard {x}")
+    c("PUT", "/api/settings", {"smtp_pass": "abcdefgh"})
+    ok(run()[1]["sent"] == 3 and c("GET", "/api/dashboard")[1]["mail_failed"] == [], f"{n}: sent after the mail server works again")
+
+    run_sql(c, "UPDATE {mails} SET status='sending', updated_at='2026-01-01 00:00:00' WHERE stage='late2'")
+    x, y = run()[1], c("GET", f"/api/invoices/{ids['late2']}")[1]["mails"]
+    ok(x["sent"] == 0 and "interrupted" in y[0]["note"], f"{n}: interrupted, not sent twice {x} {y}")
+
+    # recurring invoices
+    body = {"customer_id": ali, "every": "m1", "next_date": day(0), "due_days": 7, "auto_send": True, "tax_label": "SST", "tax_rate": 6, "payment_info": "Maybank 1",
+            "notes": "For {month}", "items": [{"description": "Rent {month}", "details": "Year {year}", "qty": 2, "unit_price": 5000}]}
+    for bad, text in (({"customer_id": 0}, "choose a customer"), ({"every": "d1"}, "how often"), ({"next_date": day(-1)}, "in the past"), ({"next_date": "x"}, "date of the next"),
+                      ({"end_date": day(-1)}, "last date"), ({"items": []}, "line item")):
+        code, x = c("POST", "/api/recurring", {**body, **bad})
+        ok(code == 400 and text in str(x), f"{n}: recurring {bad} {x}")
+    code, rec = c("POST", "/api/recurring", body)
+    ok(code == 200 and rec["total"] == 10600 and rec["payment_info"] is None and rec["customer_name"] == "Ali" and rec["active"] == 1 and rec["invoices"] == 0, f"{n}: recurring {rec}")
+    ok(run()[1] == {"made": 1, "sent": 1, "failed": 0} and got()[0][1].startswith("Invoice AUTO-0001 from Kedai"), f"{n}: first invoice {got()}")
+    first = next(i for i in c("GET", "/api/invoices")[1] if i["number"] == "AUTO-0001")
+    first = c("GET", f"/api/invoices/{first['id']}")[1]
+    month = f"{datetime.date.today():%B %Y}"
+    ok((first["status"], first["total"], first["issue_date"], first["due_date"], first["items"][0]["description"], first["items"][0]["details"], first["notes"], first["recurring_id"])
+       == ("sent", 10600, day(0), day(7), f"Rent {month}", f"Year {day(0)[:4]}", f"For {month}", rec["id"]) and first["sent_at"], f"{n}: {first}")
+    ok(run()[1] == {"made": 0, "sent": 0, "failed": 0}, f"{n}: one per month")
+    ok(c("GET", "/api/next-number")[1]["number"] == "AUTO-0002", f"{n}: numbering goes on")
+    # the computer was off: every missed invoice is made, but old ones are not sent
+    run_sql(c, f"UPDATE {{recurring}} SET every='w1', start_date='{day(-21)}', next_date='{day(-21)}', made=0")
+    ok(run()[1] == {"made": 4, "sent": 1, "failed": 0} and got()[0][1].startswith("Invoice AUTO-0005"), f"{n}: missed weeks {got()}")
+    rows = sorted((i["number"], i["issue_date"], i["status"]) for i in c("GET", "/api/invoices")[1] if i["number"].startswith("AUTO"))
+    ok(rows[1:] == [("AUTO-0002", day(-21), "draft"), ("AUTO-0003", day(-14), "draft"), ("AUTO-0004", day(-7), "draft"), ("AUTO-0005", day(0), "sent")], f"{n}: {rows}")
+    c("POST", f"/api/recurring/{rec['id']}/active", {"active": False})
+    run_sql(c, f"UPDATE {{recurring}} SET next_date='{day(-14)}', made=1")
+    ok(run()[1]["made"] == 0, f"{n}: paused")
+    x = c("POST", f"/api/recurring/{rec['id']}/active", {"active": True})[1]
+    ok((x["next_date"], x["made"]) == (day(0), 3), f"{n}: goes on without the missed ones {x}")
+    x = c("PUT", f"/api/recurring/{rec['id']}", {**body, "every": "m3", "next_date": day(5), "end_date": day(6), "auto_send": False, "payment_info": "Cash"})[1]
+    ok((x["start_date"], x["made"], x["every"], x["auto_send"], x["payment_info"], x["ended"]) == (day(5), 0, "m3", 0, "Cash", False), f"{n}: changed {x}")
+    run_sql(c, f"UPDATE {{recurring}} SET start_date='{day(-1)}', next_date='{day(-1)}', end_date='{day(0)}'")
+    ok(run()[1] == {"made": 1, "sent": 0, "failed": 0} and c("GET", "/api/recurring")[1]["rows"][0]["ended"], f"{n}: last one, not sent")
+    ok("recurring invoice" in str(c("POST", "/api/customers", {"name": "x"})[1] and _del_customer(c, body)), f"{n}: customer with a schedule stays")
+    ok(c("DELETE", f"/api/recurring/{rec['id']}")[0] == 200 and c("GET", "/api/recurring")[1]["rows"] == [] and c("GET", f"/api/recurring/{rec['id']}")[0] == 404, f"{n}: deleted")
+
+    # a copy of the data on another computer must not write to customers
+    run_sql(c, "UPDATE {settings} SET value='elsewhere' WHERE `key`='auto_home'")
+    inv("H-1", 0)
+    ok(run()[1]["sent"] == 0 and not c("GET", "/api/automation")[1]["here"], f"{n}: a copy stays quiet")
+    ok(c("POST", "/api/automation/here")[1]["here"] and run()[1]["sent"] == 1, f"{n}: until it is told to take over")
+    c("PUT", "/api/settings", {"remind_on": "0"})
+    inv("H-2", 0)
+    ok(run()[1]["sent"] == 0, f"{n}: off again")
+
+
+def _del_customer(c, body):
+    cust = c("POST", "/api/customers", {"name": "Tenant"})[1]["id"]
+    rid = c("POST", "/api/recurring", {**body, "customer_id": cust, "next_date": day(9)})[1]["id"]
+    res = c("DELETE", f"/api/customers/{cust}")
+    c("DELETE", f"/api/recurring/{rid}")
+    ok(c("DELETE", f"/api/customers/{cust}")[0] == 200, "customer without schedule can go")
+    return res
+
+
+def nice(iso):
+    d = datetime.date.fromisoformat(iso)
+    return f"{d.day} {d:%b %Y}"
+
+
+def online_page(web):
+    """The page for the customer."""
+    anon = Client("anon", web.base, False)
+    get = lambda q, method="GET": anon.raw(method, q, b"" if method == "POST" else None)
+    web("GET", "/api/status")
+    web("PUT", "/api/settings", {"online_link": "1", "doc_lang": "en"})
+    inv = next(i for i in web("GET", "/api/invoices")[1] if i["number"] == "R-5")
+    path = f"/api/invoices/{inv['id']}"
+    url = web("POST", path + "/link", {})[1]["url"]
+    msg = web("GET", path + "/share")[1]["message"]
+    ok(url.startswith(web.base + "/?i=") and len(url.split("=")[1].split("-")[-1]) == 28 and url in msg, f"link {url} in {msg}")
+    q = url[len(web.base):]
+    code, page, h = get(q)
+    page = page.decode()
+    ok(code == 200 and "R-5" in page and "RM 100.00" in page and "Maybank 1" in page and "noindex" in h["X-Robots-Tag"] and "Overdue" in page, f"online page {code} {page[-1500:]}")
+    code, pdf, h = get(q + "&pdf=1")
+    ok(code == 200 and pdf[:5] == b"%PDF-" and "R-5.pdf" in h["Content-Disposition"], "online PDF")
+    ok(not web("GET", path)[1]["viewed_at"], "a chat preview is not a visit")
+    web.web = False
+    web.raw("POST", q)
+    web.web = True
+    ok(not web("GET", path)[1]["viewed_at"], "neither is the owner")
+    get(q, "POST")
+    ok(web("GET", path)[1]["viewed_at"], "customer opened it")
+    for bad in (q[:-1], q[:-1] + ("0" if q[-1] != "0" else "1"), "/?i=", "/?i=main-" + q[4:], "/?i=c12345678-" + q[4:], "/?i=%27%20OR%201=1", "/?i[]=1"):
+        code, page, _ = get(bad)
+        ok(b"R-5" not in page and (code == 404 or bad == "/?i[]=1"), f"wrong link {bad} {code}")
+    web("POST", path + "/status", {"status": "void"})
+    ok(b"cancelled" in get(q)[1] and b"Maybank" not in get(q)[1], "void online")
+    web("POST", path + "/status", {"status": "draft"})
+    ok(get(q)[0] == 404, "a draft is not online")
+    web("POST", path + "/status", {"status": "sent"})
+    new = web("POST", path + "/link", {"new": True})[1]["url"]
+    ok(new != url and get(q)[0] == 404 and get(new[len(web.base):])[0] == 200, "a new link ends the old one")
+    web("PUT", "/api/settings", {"online_link": "0"})
+    ok(get(new[len(web.base):])[0] == 404 and web("POST", path + "/link", {})[1]["url"] == "", "online pages switched off")
+    cron = web("GET", "/api/automation")[1]["cron"]
+    code, text, _ = get(cron["url"][len(web.base):])
+    ok(code == 200 and text.startswith(b"OK") and web("GET", "/api/automation")[1]["cron"]["last"] > time.time() - 60, f"cron {code} {text}")
+    ok(get("/?cron=" + "0" * 32)[0] == 403 and get("/?cron=")[0] == 403, "cron needs its key")
+    ok(web("POST", "/api/jobs/run", {})[1] == {"made": 0, "sent": 0, "failed": 0}, "the open app asks quietly")
+
+
+def schedule_dates(web):
+    """Both versions give the same dates for every schedule."""
+    code = """define('EZ_ROOT', $argv[1]); require EZ_ROOT . '/app/api.php'; require EZ_ROOT . '/app/jobs.php';
+        foreach (json_decode($argv[2]) as $x) { $o[] = occurrence(...$x); } echo json_encode($o);"""
+    rnd = random.Random(3)
+    cases = [[(datetime.date(2024, 1, 1) + datetime.timedelta(days=rnd.randrange(1500))).isoformat(), rnd.choice(["w1", "w2", "m1", "m2", "m3", "m6", "m12"]), rnd.randrange(40)] for _ in range(400)]
+    cases += [["2026-01-31", "m1", k] for k in range(14)] + [["2024-02-29", "m12", k] for k in range(5)]
+    mine = subprocess.run([sys.executable, "-B", "-c", "import json,sys; sys.path.insert(0, sys.argv[1]); import eazy_invoice as a; print(json.dumps([a.occurrence(*x) for x in json.loads(sys.argv[2])]))",
+                           root, json.dumps(cases)], capture_output=True, text=True, env={**os.environ, "EAZY_DATA_DIR": os.path.join(tmp, "dates")}).stdout
+    web_ = subprocess.run(["php", "-r", code, "--", web.dir, json.dumps(cases)], capture_output=True, text=True).stdout
+    ok(mine and json.loads(mine) == json.loads(web_ or "0"), f"schedule dates {mine[:200]} {web_[:200]}")
+    ok(json.loads(mine)[400:404] == ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"], "the 31st stays the last day")
 
 
 def main():

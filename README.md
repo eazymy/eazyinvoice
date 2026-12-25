@@ -32,6 +32,9 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **To do today** | Dashboard list of overdue and due-soon invoices, expiring quotations and unsent drafts, with one-click reminders |
 | **Statements** | One PDF per customer with all their unpaid invoices and the total owed |
 | **Reminders** | Overdue and part-paid invoices get a polite reminder message instead |
+| **Automatic reminders** | Off until you turn them on: an e-mail with the invoice before, on and after the due date. They stop when the payment is recorded |
+| **Recurring invoices** | Rent, monthly fees, maintenance: made on their date, as a draft or sent by e-mail right away |
+| **Online invoice page** | Web version: a private link where the customer sees the invoice on the phone, downloads the PDF and copies your payment details |
 | **Dashboard & reports** | Outstanding, overdue, received, top customers and items, payments by method |
 | **Export** | Invoices, invoice lines, payments and customers to Excel (CSV) |
 | **Several companies** | Switch from the bottom-left corner. Each company has its own invoices, customers, numbering, settings and password |

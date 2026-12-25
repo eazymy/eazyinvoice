@@ -197,6 +197,7 @@ function load_invoice(int $id): array
     $d['items'] = db()->all('SELECT * FROM {invoice_items} WHERE invoice_id=? ORDER BY position,id', [$id]);
     $d['payments'] = db()->all('SELECT * FROM {payments} WHERE invoice_id=? ORDER BY date DESC,id DESC', [$id]);
     $d['quote'] = db()->row('SELECT id, number FROM {quotes} WHERE invoice_id=? ORDER BY id LIMIT 1', [$id]);
+    $d['mails'] = db()->all('SELECT * FROM {mails} WHERE invoice_id=? ORDER BY id', [$id]);
     return $d;
 }
 
@@ -246,6 +247,8 @@ function api_dashboard(): array
             'invoice_count' => count($rows), 'customer_count' => $customers,
             'unpaid_count' => count(array_filter($active, fn($r) => $r['balance'] > 0))],
         'monthly' => $monthly, 'recent' => array_slice($rows, 0, 6), 'attention' => array_slice($attention, 0, 5),
+        'mail_failed' => db()->all("SELECT i.id, i.number, m.note FROM {mails} m JOIN {invoices} i ON i.id=m.invoice_id WHERE m.status='failed' AND m.updated_at>=? ORDER BY m.id DESC",
+            [add_days(today(), -7)]),
         'todo' => todo_list($rows, $quotes), 'guide' => guide_state($rows, $customers, count($pays)),
     ];
 }
@@ -346,6 +349,9 @@ function api_customer_delete(int $id): array
         }
         if ($n = (int)db()->val('SELECT COUNT(*) FROM {quotes} WHERE customer_id=?', [$id])) {
             throw new ApiError("This customer has $n quotation(s). Delete those quotations first.");
+        }
+        if (db()->row('SELECT id FROM {recurring} WHERE customer_id=?', [$id])) {
+            throw new ApiError('This customer has a recurring invoice. Delete that first.');
         }
         db()->q('DELETE FROM {customers} WHERE id=?', [$id]);
         return ['ok' => true];

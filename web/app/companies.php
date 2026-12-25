@@ -71,12 +71,12 @@ function save_registry(array $reg): void
 }
 
 /** Company open in this browser (each browser can have another one open). */
-function current_company(?string $set = null): string
+function current_company(?string $set = null, bool $remember = true): string
 {
     static $cid = null;
     if ($set !== null) {
         $cid = $set;
-        send_cookie('ez_company', $set, time() + 86400 * 365);
+        $remember && send_cookie('ez_company', $set, time() + 86400 * 365);
     }
     if ($cid === null) {
         $reg = load_registry();

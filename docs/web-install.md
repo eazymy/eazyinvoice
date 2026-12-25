@@ -64,12 +64,14 @@ Needs Crater 5 or 6 on the same hosting (or a Crater database that Eazy Invoice 
 - Customers, items, invoices, payments and estimates come over with the same numbers and totals, and numbering goes on where Crater stopped.
 - Crater is only read. You can try it first and import again on the day you switch: each import is added as a new company, and you can delete the old one in Settings.
 - Each currency used in Crater becomes its own company, because a company in Eazy Invoice has one currency.
-- Not copied: the logo, expenses and recurring invoice schedules.
+- Not copied: the logo, expenses and recurring invoice schedules. Set the schedules up again under **Recurring**.
 
 ## Later
 
 - **Updates**: "Check for updates" at the bottom left. Your data is backed up first. You can also extract a newer zip over the old files:
   your data is in the `data` folder, which is not in the zip.
+- **Reminders and recurring invoices on time**: Settings → Automatic reminders shows one command for the terminal of your server (or an address for a cron job
+  in your hosting panel, every 15 minutes). Without it they wait until somebody opens the site.
 - **Backups**: Settings → Data & export → Download backup, once for each company. The server also keeps a daily copy for the last 14 days.
 - **Forgot your username or password**: create an empty file `reset-password.txt` in the `data` folder with the file manager, then reload the login page
   within an hour: it shows your username and lets you set a new password.

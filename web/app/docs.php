@@ -238,13 +238,13 @@ function send_document(string $kind, int $id): void
     send_bytes(render_pdf($spec, settings()), 'application/pdf', $spec['file_title'] . '.pdf', ($_GET['inline'] ?? '') === '1');
 }
 
-function share_document(string $kind, int $id): array
+function share_document(string $kind, int $id, ?bool $remind = null): array
 {
     $s = settings();
     [$spec, $d] = document($kind, $id);
     $L = EZ['share_text'][doc_lang($s)];
     $sym = symbol($s);
-    $remind = ($_GET['remind'] ?? '') === '1';
+    $remind ??= ($_GET['remind'] ?? '') === '1';
     $v = ['company' => $s['company_name']];
     $info = trim($s['payment_info']);
     $out = $kind;
@@ -271,10 +271,11 @@ function share_document(string $kind, int $id): array
             $key = in_array($st, ['overdue', 'partial'], true) ? $st : ($remind && $st === 'sent' ? 'due_soon' : 'invoice');
             $out = $key === 'invoice' ? 'invoice' : 'reminder';
             $info = trim(payment_info($inv, $s));
+            $link = invoice_link($inv['id'], $s);
         }
     }
     $v += ['hi' => trim((string)$name) !== '' ? fill($L['hi'], ['name' => trim($name)]) : $L['hi0'], 'bye' => fill($L['bye'], ['company' => $s['company_name']]),
-        'how' => $info !== '' ? fill($L['how'], ['info' => $info]) : ''];
+        'link' => empty($link) ? '' : fill($L['link'], ['url' => $link]), 'how' => $info !== '' ? fill($L['how'], ['info' => $info]) : ''];
     return ['kind' => $out, 'subject' => fill($L[$key][0], $v), 'message' => fill($L[$key][1], $v), 'email' => (string)$email,
         'smtp_ready' => smtp_ready($s), 'pdf_name' => $spec['file_title'] . '.pdf'];
 }

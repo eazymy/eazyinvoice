@@ -37,7 +37,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.7.0"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -121,7 +121,8 @@ CREATE TABLE IF NOT EXISTS invoices (
   subtotal INTEGER DEFAULT 0, discount_total INTEGER DEFAULT 0, tax_total INTEGER DEFAULT 0,
   total INTEGER DEFAULT 0, paid_total INTEGER DEFAULT 0,
   payment_info TEXT, do_number TEXT DEFAULT '', sent_at TEXT,
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  token TEXT DEFAULT '', viewed_at TEXT, no_reminders INTEGER DEFAULT 0, recurring_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS invoice_items (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -158,6 +159,20 @@ CREATE TABLE IF NOT EXISTS quote_items (
   qty REAL DEFAULT 1, unit_price INTEGER DEFAULT 0, amount INTEGER DEFAULT 0,
   class_code TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS recurring (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id INTEGER REFERENCES customers(id),
+  data TEXT DEFAULT '{}', total INTEGER DEFAULT 0,
+  every TEXT DEFAULT 'm1', start_date TEXT, made INTEGER DEFAULT 0, next_date TEXT, end_date TEXT,
+  due_days INTEGER DEFAULT 14, auto_send INTEGER DEFAULT 0, active INTEGER DEFAULT 1,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS mails (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+  stage TEXT DEFAULT '', status TEXT DEFAULT 'queued', email TEXT DEFAULT '', note TEXT DEFAULT '', tries INTEGER DEFAULT 0,
+  updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 DEFAULT_SETTINGS = {
@@ -178,6 +193,9 @@ DEFAULT_SETTINGS = {
     "default_class_code": "022",
     # sending by e-mail (optional; without it the e-mail app opens instead)
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from_name": "",
+    # automatic reminders (see "automatic tasks"): days before the due date (0 = off), on the due date, then every x days late, at most n times
+    "remind_on": "0", "remind_before": "3", "remind_due": "1", "remind_every": "7", "remind_max": "3", "remind_hour": "9",
+    "online_link": "1",  # web version: messages to customers have a link to the invoice
     # app behaviour
     "update_check": "1", "guide_dismissed": "0",
     # native window: the close button hides the window to the system tray (right-click the tray icon to quit)
@@ -185,9 +203,12 @@ DEFAULT_SETTINGS = {
     # languages: lang = the app screens, doc_lang = invoices, receipts, delivery orders and messages to customers
     "lang": "en", "doc_lang": "en",
     "password_hash": "", "password_salt": "",
+    # the installation that does the automatic tasks: a copy of the data somewhere else must not e-mail customers a second time
+    "auto_home": "", "remind_since": "",
 }
 SECRET_SETTING_KEYS = ("password_hash", "password_salt", "smtp_pass")
-PUBLIC_SETTING_KEYS = [k for k in DEFAULT_SETTINGS if k not in SECRET_SETTING_KEYS + ("onboarded",)]
+HIDDEN_SETTING_KEYS = ("onboarded", "auto_home", "remind_since")
+PUBLIC_SETTING_KEYS = [k for k in DEFAULT_SETTINGS if k not in SECRET_SETTING_KEYS + HIDDEN_SETTING_KEYS]
 
 
 class DB:
@@ -216,6 +237,10 @@ ADDED_COLUMNS = [
     ("products", "class_code", "TEXT DEFAULT ''"),
     ("invoice_items", "class_code", "TEXT DEFAULT ''"),
     ("payments", "receipt_no", "TEXT DEFAULT ''"),
+    ("invoices", "token", "TEXT DEFAULT ''"),  # 2.7: page for the customer (web version)
+    ("invoices", "viewed_at", "TEXT"),
+    ("invoices", "no_reminders", "INTEGER DEFAULT 0"),
+    ("invoices", "recurring_id", "INTEGER"),
 ]
 
 
@@ -934,6 +959,7 @@ def load_invoice(c, inv_id):
     d["payments"] = [dict(x) for x in c.execute("SELECT * FROM payments WHERE invoice_id=? ORDER BY date DESC,id DESC", (inv_id,))]
     qr = c.execute("SELECT id, number FROM quotes WHERE invoice_id=? ORDER BY id LIMIT 1", (inv_id,)).fetchone()
     d["quote"] = dict(qr) if qr else None
+    d["mails"] = [dict(x) for x in c.execute("SELECT * FROM mails WHERE invoice_id=? ORDER BY id", (inv_id,))]
     return d
 
 
@@ -943,6 +969,9 @@ def api_dashboard(h, q):
         rows = [inv_dict(r) for r in c.execute("SELECT * FROM invoices ORDER BY issue_date DESC, id DESC")]
         pays = [dict(r) for r in c.execute("SELECT date, amount FROM payments")]
         customers = c.execute("SELECT COUNT(*) FROM customers").fetchone()[0]
+        mail_failed = [dict(r) for r in c.execute("SELECT i.id, i.number, m.note FROM mails m JOIN invoices i ON i.id=m.invoice_id "
+                                                  "WHERE m.status='failed' AND m.updated_at>=? ORDER BY m.id DESC",
+                                                  ((t - datetime.timedelta(days=7)).isoformat(),))]
         quotes = [quote_dict(r) for r in c.execute("SELECT * FROM quotes WHERE status='sent' AND invoice_id IS NULL")]
     active = [r for r in rows if r["status"] not in ("draft", "void")]
     outstanding = sum(r["balance"] for r in active)
@@ -976,6 +1005,7 @@ def api_dashboard(h, q):
         "recent": rows[:6],
         "attention": sorted(overdue, key=lambda r: r["due_date"] or "")[:5],
         "todo": todo_list(rows, quotes),
+        "mail_failed": mail_failed,
         "guide": guide_state(rows, customers, len(pays)),
     }
 
@@ -1077,6 +1107,8 @@ def api_customer_delete(h, q, cid):
         n = c.execute("SELECT COUNT(*) FROM quotes WHERE customer_id=?", (int(cid),)).fetchone()[0]
         if n:
             raise ApiError(f"This customer has {n} quotation(s). Delete those quotations first.")
+        if c.execute("SELECT 1 FROM recurring WHERE customer_id=?", (int(cid),)).fetchone():
+            raise ApiError("This customer has a recurring invoice. Delete that first.")
         c.execute("DELETE FROM customers WHERE id=?", (int(cid),))
     return {"ok": True}
 
@@ -1586,6 +1618,9 @@ def api_settings_put(h, q):
         vals["smtp_pass"] = b["smtp_pass"]
     if b.get("clear_smtp_pass"):
         vals["smtp_pass"] = ""
+    old = get_settings()
+    if vals.get("remind_on") == "1" and old.get("remind_on") != "1":  # from now on: nothing is sent for days that have passed
+        vals.update(remind_since=today(), auto_home=home_id())
     put_settings(vals)
     return api_settings_get(h, q)
 
@@ -1892,47 +1927,47 @@ def api_reports(h, q):
 # Messages to customers (e-mail), in the document language. {how} = the payment details block.
 SHARE_TEXT = {
     "en": {
-        "hi": "Hi {name},", "hi0": "Hi,", "how": "\n\nPayment details:\n{info}", "bye": "\n\nThank you,\n{company}",
-        "invoice": ("Invoice {no} from {company}", "{hi}\n\nPlease find attached invoice {no} for {total}, due {due}.{how}{bye}"),
+        "hi": "Hi {name},", "hi0": "Hi,", "link": "\n\nView and download it online:\n{url}", "how": "\n\nPayment details:\n{info}", "bye": "\n\nThank you,\n{company}",
+        "invoice": ("Invoice {no} from {company}", "{hi}\n\nPlease find attached invoice {no} for {total}, due {due}.{link}{how}{bye}"),
         "due_soon": ("Reminder: invoice {no} is due {due}", "{hi}\n\nA friendly reminder that invoice {no} for {bal} is due on {due}. "
-                     "If you have already paid, thank you, and please send us the payment slip.{how}{bye}"),
+                     "If you have already paid, thank you, and please send us the payment slip.{link}{how}{bye}"),
         "quote_follow": ("Quotation {no} - following up", "{hi}\n\nJust following up on quotation {no} for {total}. It is valid until {valid}.\n\n"
                          "Let us know if you would like to go ahead, or if you have any questions.{bye}"),
         "statement": ("Statement of account from {company}", "{hi}\n\nAttached is your statement of account as of {date}. "
                       "Total outstanding: {bal} ({n} invoice(s)).{how}{bye}"),
         "overdue": ("Reminder: invoice {no} is overdue", "{hi}\n\nA friendly reminder that invoice {no} for {bal} was due on {due}. "
-                    "If you have already paid, please ignore this message and send us the payment slip.{how}{bye}"),
-        "partial": ("Invoice {no} - balance {bal}", "{hi}\n\nThank you for your payment so far. The balance for invoice {no} is {bal}, due {due}.{how}{bye}"),
+                    "If you have already paid, please ignore this message and send us the payment slip.{link}{how}{bye}"),
+        "partial": ("Invoice {no} - balance {bal}", "{hi}\n\nThank you for your payment so far. The balance for invoice {no} is {bal}, due {due}.{link}{how}{bye}"),
         "receipt": ("Receipt {rno} from {company}", "{hi}\n\nThank you! We have received your payment of {amt} for invoice {no} on {date}.\n\n"
                     "Receipt {rno} is attached for your records.{bye}"),
         "quote": ("Quotation {no} from {company}", "{hi}\n\nPlease find attached quotation {no} for {total}, valid until {valid}.\n\n"
                   "Just reply to this message if you would like to go ahead.{bye}"),
     },
     "ms": {
-        "hi": "Hai {name},", "hi0": "Hai,", "how": "\n\nButiran pembayaran:\n{info}", "bye": "\n\nTerima kasih,\n{company}",
-        "invoice": ("Invois {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan invois {no} berjumlah {total}, perlu dibayar sebelum {due}.{how}{bye}"),
+        "hi": "Hai {name},", "hi0": "Hai,", "link": "\n\nLihat dan muat turun dalam talian:\n{url}", "how": "\n\nButiran pembayaran:\n{info}", "bye": "\n\nTerima kasih,\n{company}",
+        "invoice": ("Invois {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan invois {no} berjumlah {total}, perlu dibayar sebelum {due}.{link}{how}{bye}"),
         "due_soon": ("Peringatan: invois {no} perlu dibayar pada {due}", "{hi}\n\nIni peringatan mesra bahawa invois {no} berjumlah {bal} perlu dibayar pada {due}. "
-                     "Jika anda sudah membuat bayaran, terima kasih, dan sila kongsikan slip bayaran dengan kami.{how}{bye}"),
+                     "Jika anda sudah membuat bayaran, terima kasih, dan sila kongsikan slip bayaran dengan kami.{link}{how}{bye}"),
         "quote_follow": ("Sebut harga {no} - susulan", "{hi}\n\nSaya ingin bertanya tentang sebut harga {no} berjumlah {total}. Ia sah sehingga {valid}.\n\n"
                          "Beritahu kami jika anda ingin teruskan, atau jika ada sebarang soalan.{bye}"),
         "statement": ("Penyata akaun daripada {company}", "{hi}\n\nBersama ini dilampirkan penyata akaun anda setakat {date}. "
                       "Jumlah tertunggak: {bal} ({n} invois).{how}{bye}"),
         "overdue": ("Peringatan: invois {no} telah lewat", "{hi}\n\nIni peringatan mesra bahawa invois {no} berjumlah {bal} telah tamat tempoh pada {due}. "
-                    "Jika anda sudah membuat bayaran, sila abaikan mesej ini dan kongsikan slip bayaran dengan kami.{how}{bye}"),
-        "partial": ("Invois {no} - baki {bal}", "{hi}\n\nTerima kasih atas bayaran anda setakat ini. Baki untuk invois {no} ialah {bal}, perlu dibayar sebelum {due}.{how}{bye}"),
+                    "Jika anda sudah membuat bayaran, sila abaikan mesej ini dan kongsikan slip bayaran dengan kami.{link}{how}{bye}"),
+        "partial": ("Invois {no} - baki {bal}", "{hi}\n\nTerima kasih atas bayaran anda setakat ini. Baki untuk invois {no} ialah {bal}, perlu dibayar sebelum {due}.{link}{how}{bye}"),
         "receipt": ("Resit {rno} daripada {company}", "{hi}\n\nTerima kasih! Kami telah menerima bayaran anda sebanyak {amt} untuk invois {no} pada {date}.\n\n"
                     "Resit {rno} dilampirkan untuk rekod anda.{bye}"),
         "quote": ("Sebut harga {no} daripada {company}", "{hi}\n\nBersama ini dilampirkan sebut harga {no} berjumlah {total}, sah sehingga {valid}.\n\n"
                   "Balas sahaja mesej ini jika anda ingin teruskan.{bye}"),
     },
     "zh": {
-        "hi": "{name} 您好，", "hi0": "您好，", "how": "\n\n付款方式：\n{info}", "bye": "\n\n谢谢！\n{company}",
-        "invoice": ("{company} 发票 {no}", "{hi}\n\n附上发票 {no}，金额 {total}，请于 {due} 前付款。{how}{bye}"),
-        "due_soon": ("提醒：发票 {no} 将于 {due} 到期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）将于 {due} 到期。如您已付款，谢谢，请将付款凭证发给我们。{how}{bye}"),
+        "hi": "{name} 您好，", "hi0": "您好，", "link": "\n\n在线查看和下载：\n{url}", "how": "\n\n付款方式：\n{info}", "bye": "\n\n谢谢！\n{company}",
+        "invoice": ("{company} 发票 {no}", "{hi}\n\n附上发票 {no}，金额 {total}，请于 {due} 前付款。{link}{how}{bye}"),
+        "due_soon": ("提醒：发票 {no} 将于 {due} 到期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）将于 {due} 到期。如您已付款，谢谢，请将付款凭证发给我们。{link}{how}{bye}"),
         "quote_follow": ("报价单 {no} 跟进", "{hi}\n\n想跟进一下报价单 {no}（{total}），有效期至 {valid}。\n\n如果没问题可以开始，或有任何疑问，随时告诉我们。{bye}"),
         "statement": ("{company} 对账单", "{hi}\n\n附上截至 {date} 的对账单，未付总额 {bal}（共 {n} 张发票）。{how}{bye}"),
-        "overdue": ("提醒：发票 {no} 已逾期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）已于 {due} 到期。如您已付款，请忽略此信息，并将付款凭证发给我们。{how}{bye}"),
-        "partial": ("发票 {no} 余额 {bal}", "{hi}\n\n感谢您的付款。发票 {no} 尚余 {bal}，请于 {due} 前付清。{how}{bye}"),
+        "overdue": ("提醒：发票 {no} 已逾期", "{hi}\n\n温馨提醒：发票 {no}（{bal}）已于 {due} 到期。如您已付款，请忽略此信息，并将付款凭证发给我们。{link}{how}{bye}"),
+        "partial": ("发票 {no} 余额 {bal}", "{hi}\n\n感谢您的付款。发票 {no} 尚余 {bal}，请于 {due} 前付清。{link}{how}{bye}"),
         "receipt": ("{company} 收据 {rno}", "{hi}\n\n谢谢！我们已于 {date} 收到您为发票 {no} 支付的 {amt}。\n\n附上收据 {rno}，请妥善保存。{bye}"),
         "quote": ("{company} 报价单 {no}", "{hi}\n\n附上报价单 {no}，金额 {total}，有效期至 {valid}。\n\n如果没问题，直接回复这条信息就可以了。{bye}"),
     },
@@ -1948,6 +1983,7 @@ def share_texts(inv, s, pay=None, remind=False):
          "due": doc_date(s, inv["due_date"])}
     v["hi"] = L["hi"].format(name=name) if name else L["hi0"]
     v["bye"] = L["bye"].format(company=company)
+    v["link"] = ""  # only the web version has a page for the customer
     if pay:
         kind = "receipt"
         v.update(rno=pay["receipt_no"], amt=money(pay["amount"], sym), date=doc_date(s, pay["date"]), how="")
@@ -2250,6 +2286,353 @@ def api_export(h, q, kind):
 
 # --------------------------------------------------------------------------- updates (GitHub Releases)
 
+# --------------------------------------------------------------------------- automatic tasks: recurring invoices and reminders
+# The desktop app does them while it is open; the web version when the hosting calls ?cron=..., or when somebody opens the site.
+
+JOB_LOCK = threading.Lock()
+EVERY = ("w1", "w2", "m1", "m2", "m3", "m6", "m12")
+LATE_DAYS = 2  # a task that was missed (computer off) is still done this many days later; after that it is skipped
+MAX_TRIES = 5
+RETRY_AFTER = 3600  # seconds
+
+
+def shift_days(iso, n):
+    return (datetime.date.fromisoformat(iso) + datetime.timedelta(days=n)).isoformat()
+
+
+def occurrence(start, every, n):
+    """The n-th date of a schedule, counted from the start so that the 31st stays the last day of the month."""
+    k = int(every[1:]) * n
+    if every[0] == "w":
+        return shift_days(start, 7 * k)
+    d = datetime.date.fromisoformat(start)
+    y, m = divmod(d.year * 12 + d.month - 1 + k, 12)
+    last = (datetime.date(y + (m == 11), (m + 1) % 12 + 1, 1) - datetime.timedelta(days=1)).day
+    return datetime.date(y, m + 1, min(d.day, last)).isoformat()
+
+
+def home_id():
+    """This installation and company."""
+    path = os.path.join(DATA_DIR, "install-id")
+    try:
+        with open(path, encoding="utf-8") as f:
+            key = f.read().strip()
+    except OSError:
+        key = ""
+    if not key:
+        key = secrets.token_hex(16)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(key)
+    return hashlib.sha256(f"{key}|{STATE['company']}".encode()).hexdigest()[:24]
+
+
+def recurring_dict(c, r):
+    d = dict(r)
+    d.update(json.loads(d.pop("data") or "{}"))
+    cu = c.execute("SELECT name, email FROM customers WHERE id=?", (d["customer_id"],)).fetchone()
+    d["customer_name"], d["email"] = (cu["name"], cu["email"] or "") if cu else ("—", "")
+    d["ended"] = bool(d["end_date"] and d["next_date"] > d["end_date"])
+    d["invoices"] = c.execute("SELECT COUNT(*) FROM invoices WHERE recurring_id=?", (d["id"],)).fetchone()[0]
+    return d
+
+
+def load_recurring(c, rid):
+    r = c.execute("SELECT * FROM recurring WHERE id=?", (int(rid),)).fetchone()
+    if not r:
+        raise ApiError("Recurring invoice not found.", 404)
+    return recurring_dict(c, r)
+
+
+def api_recurring_list(h, q):
+    s = get_settings()
+    with DB() as c:
+        rows = [recurring_dict(c, r) for r in c.execute("SELECT * FROM recurring ORDER BY active DESC, next_date, id")]
+    return {"here": s.get("auto_home") in ("", home_id()), "smtp_ready": smtp_ready(s), "rows": rows}
+
+
+def api_recurring_get(h, q, rid):
+    with DB() as c:
+        return load_recurring(c, rid)
+
+
+def api_recurring_save(h, q, rid=0):
+    b = h.body()
+    rid = int(rid)
+    s = get_settings()
+    with DB() as c:
+        cust = c.execute("SELECT id FROM customers WHERE id=?", (to_int(b.get("customer_id")),)).fetchone()
+        if not cust:
+            raise ApiError("Please choose a customer.")
+        every = b.get("every")
+        if every not in EVERY:
+            raise ApiError("Choose how often the invoice repeats.")
+        nxt = valid_date(b.get("next_date"))
+        if not nxt:
+            raise ApiError("Choose the date of the next invoice.")
+        end = valid_date(b.get("end_date")) or None
+        if nxt < today() and not (rid and load_recurring(c, rid)["next_date"] == nxt):
+            raise ApiError("The next invoice date cannot be in the past.")
+        if end and end < nxt:
+            raise ApiError("The last date must be after the next invoice date.")
+        items = parse_items(b)
+        data = {"discount_type": "fixed" if b.get("discount_type") == "fixed" else "percent", "discount_value": to_float(b.get("discount_value")),
+                "tax_label": str(b.get("tax_label") or "Tax").strip() or "Tax", "tax_rate": to_float(b.get("tax_rate")),
+                "notes": str(b.get("notes") or ""), "terms": str(b.get("terms") or ""), "payment_info": str(b.get("payment_info") or ""), "items": items}
+        if data["payment_info"].strip() == (s.get("payment_info") or "").strip():
+            data["payment_info"] = None  # follow the payment details in Settings
+        f = {"customer_id": cust["id"], "data": json.dumps(data), "total": compute_totals(items, data["discount_type"], data["discount_value"], data["tax_rate"])["total"],
+             "every": every, "next_date": nxt, "end_date": end, "due_days": min(max(to_int(b.get("due_days"), 14), 0), 365), "auto_send": 1 if b.get("auto_send") else 0}
+        if rid:
+            old = load_recurring(c, rid)
+            if old["next_date"] != nxt or old["every"] != every:
+                f.update(start_date=nxt, made=0)
+            c.execute(f"UPDATE recurring SET {','.join(k + '=?' for k in f)}, updated_at=CURRENT_TIMESTAMP WHERE id=?", [*f.values(), rid])
+        else:
+            f["start_date"] = nxt
+            rid = c.execute(f"INSERT INTO recurring({','.join(f)}) VALUES({','.join('?' * len(f))})", list(f.values())).lastrowid
+    if not s.get("auto_home"):
+        put_settings({"auto_home": home_id()})
+    with DB() as c:
+        return load_recurring(c, rid)
+
+
+def api_recurring_delete(h, q, rid):
+    with DB() as c:
+        c.execute("DELETE FROM recurring WHERE id=?", (int(rid),))
+        c.execute("UPDATE invoices SET recurring_id=NULL WHERE recurring_id=?", (int(rid),))
+    return {"ok": True}
+
+
+def api_recurring_active(h, q, rid):
+    """Pause or go on. Dates that passed during the pause are skipped."""
+    on = bool(h.body().get("active"))
+    with DB() as c:
+        r = load_recurring(c, rid)
+        n, nxt = r["made"], r["next_date"]
+        while on and not r["active"] and nxt < today():
+            n += 1
+            nxt = occurrence(r["start_date"], r["every"], n)
+        c.execute("UPDATE recurring SET active=?, made=?, next_date=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", (int(on), n, nxt, int(rid)))
+        return load_recurring(c, rid)
+
+
+MONTH_NAMES = {"en": "January February March April May June July August September October November December".split(),
+               "ms": "Januari Februari Mac April Mei Jun Julai Ogos September Oktober November Disember".split()}
+
+
+def fill_period(txt, s, iso):
+    """{month} and {year} in the lines of a recurring invoice."""
+    y, m = iso[:4], int(iso[5:7])
+    lang = doc_lang(s)
+    return str(txt or "").replace("{month}", f"{y}年{m}月" if lang == "zh" else f"{MONTH_NAMES[lang][m - 1]} {y}").replace("{year}", y)
+
+
+def make_recurring(c, s, r):
+    """The next invoice of one schedule. Returns its number."""
+    d, iso = json.loads(r["data"]), r["next_date"]
+    cust = c.execute("SELECT * FROM customers WHERE id=?", (r["customer_id"],)).fetchone()
+    num = next_number(c)
+    f = {"number": num, "customer_id": cust["id"], "customer_snapshot": json.dumps({k: cust[k] for k in SNAPSHOT_FIELDS}), "issue_date": iso,
+         "due_date": shift_days(iso, r["due_days"]), "status": "draft", "payment_info": d["payment_info"], "recurring_id": r["id"],
+         **{k: d[k] for k in ("discount_type", "discount_value", "tax_label", "tax_rate")},
+         "notes": fill_period(d["notes"], s, iso), "terms": fill_period(d["terms"], s, iso),
+         **compute_totals(d["items"], d["discount_type"], d["discount_value"], d["tax_rate"])}
+    iid = c.execute(f"INSERT INTO invoices({','.join(f)}) VALUES({','.join('?' * len(f))})", list(f.values())).lastrowid
+    for i, it in enumerate(d["items"]):
+        c.execute("INSERT INTO invoice_items(invoice_id,position,description,details,qty,unit_price,amount,class_code) VALUES(?,?,?,?,?,?,?,?)",
+                  (iid, i, fill_period(it["description"], s, iso), fill_period(it["details"], s, iso), it["qty"], it["unit_price"], it["amount"], it["class_code"]))
+    c.execute("UPDATE recurring SET made=made+1, next_date=? WHERE id=?", (occurrence(r["start_date"], r["every"], r["made"] + 1), r["id"]))
+    # an old one (computer was off for weeks) stays a draft, so that the customer does not get a pile of late invoices
+    if r["auto_send"] and iso >= shift_days(today(), -LATE_DAYS):
+        c.execute("INSERT INTO mails(invoice_id,stage) VALUES(?,'invoice')", (iid,))
+    rest = num[len(s.get("invoice_prefix") or ""):]
+    if rest.isdigit() and int(rest) + 1 > to_int(s.get("next_number"), 1):
+        c.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('next_number',?)", (str(int(rest) + 1),))
+    return num
+
+
+def reminder_stages(inv, s):
+    """[(stage, date)] for one invoice, in order of date."""
+    due, every = inv["due_date"], to_int(s.get("remind_every"))
+    out = []
+    if to_int(s.get("remind_before")) > 0:
+        out.append(("before", shift_days(due, -to_int(s["remind_before"]))))
+    if s.get("remind_due") == "1":
+        out.append(("due", due))
+    if every > 0:
+        out += [(f"late{k}", shift_days(due, every * k)) for k in range(1, min(max(to_int(s.get("remind_max")), 0), 10) + 1)]
+    return [x for x in out if x[1] > (inv["issue_date"] or "") and x[1] >= (s.get("remind_since") or "9999")]
+
+
+def reminder_rows(c, s):
+    """Open invoices that can still get a reminder."""
+    if s.get("remind_on") != "1" or not s.get("remind_since"):
+        return []
+    span = max(to_int(s.get("remind_every")), 0) * min(max(to_int(s.get("remind_max")), 0), 10) + LATE_DAYS
+    return [inv_dict(r) for r in c.execute("SELECT * FROM invoices WHERE status='sent' AND paid_total<total AND COALESCE(no_reminders,0)=0 AND due_date>=? "
+                                           "ORDER BY due_date, id", (shift_days(today(), -span),)) if valid_date(r["due_date"])]
+
+
+def due_reminder(inv, s):
+    """The stage to send today, or None. When two fall together only the last one counts."""
+    t = today()
+    now = [x for x, d in reminder_stages(inv, s) if d <= t <= shift_days(d, LATE_DAYS) and not (x == "before" and t >= inv["due_date"])]
+    return now[-1] if now else None
+
+
+def contact_email(c, inv):
+    cu = c.execute("SELECT email FROM customers WHERE id=?", (inv["customer_id"],)).fetchone()
+    return (cu["email"] if cu else "") or inv["customer"].get("email") or ""
+
+
+def may_retry(m):
+    ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=RETRY_AFTER)
+    return m["status"] == "failed" and m["tries"] < MAX_TRIES and m["updated_at"] <= f"{ago:%Y-%m-%d %H:%M:%S}"
+
+
+def next_mail(cid, skip):
+    """Take one e-mail that has to go out now. It is marked first, so that it can never be sent twice."""
+    with COMPANY_LOCK:
+        if STATE["company"] != cid:
+            return None
+        s = get_settings()
+        with DB() as c:
+            for m in c.execute("SELECT m.*, i.status AS inv_status FROM mails m JOIN invoices i ON i.id=m.invoice_id WHERE m.stage='invoice' "
+                               "AND m.status IN ('queued','failed') ORDER BY m.id").fetchall():
+                if m["inv_status"] != "draft":  # sent by hand, or void
+                    c.execute("DELETE FROM mails WHERE id=?", (m["id"],))
+                elif m["id"] not in skip and (m["status"] == "queued" or may_retry(m)):
+                    c.execute("UPDATE mails SET status='sending', tries=tries+1, updated_at=CURRENT_TIMESTAMP WHERE id=?", (m["id"],))
+                    return m["id"], m["invoice_id"], "invoice"
+            for inv in reminder_rows(c, s):
+                stage = due_reminder(inv, s)
+                if not stage or not contact_email(c, inv):
+                    continue
+                m = c.execute("SELECT * FROM mails WHERE invoice_id=? AND stage=?", (inv["id"], stage)).fetchone()
+                if not m:
+                    mid = c.execute("INSERT INTO mails(invoice_id,stage,status,tries) VALUES(?,?,'sending',1)", (inv["id"], stage)).lastrowid
+                elif m["id"] not in skip and may_retry(m):
+                    mid = m["id"]
+                    c.execute("UPDATE mails SET status='sending', tries=tries+1, updated_at=CURRENT_TIMESTAMP WHERE id=?", (mid,))
+                else:
+                    continue
+                return mid, inv["id"], stage
+    return None
+
+
+def send_mail_job(cid, mid, iid, stage):
+    """Returns the error text, or an empty string."""
+    with COMPANY_LOCK:
+        if STATE["company"] != cid:
+            return "stopped"
+        s = get_settings()
+        to, note = "", ""
+        try:
+            inv, data = invoice_pdf_bytes(iid)
+            to = inv["contact"]["email"]
+            _kind, subject, body = share_texts(inv, s, remind=stage != "invoice")
+            send_email(s, to, subject, body, (pdf_name(inv["number"]), data))
+        except Exception as e:  # noqa - shown on the invoice
+            if not isinstance(e, ApiError):
+                traceback.print_exc()
+            note = str(e) or "Something went wrong."
+        with DB() as c:
+            c.execute("UPDATE mails SET status=?, email=?, note=?, updated_at=CURRENT_TIMESTAMP WHERE id=?", ("failed" if note else "sent", to, note, mid))
+        if not note and stage == "invoice":
+            mark_sent(iid)
+        return note
+
+
+def run_jobs(seconds=240):
+    """Make the invoices that are due, then send. Safe to call at any time and as often as you like."""
+    out = {"made": 0, "sent": 0, "failed": 0}
+    if not JOB_LOCK.acquire(blocking=False):
+        return out
+    try:
+        stop, cid = time.time() + seconds, STATE["company"]
+        with COMPANY_LOCK:
+            s = get_settings()
+            if s.get("onboarded") != "1" or s.get("auto_home") != home_id():
+                return out
+            for _ in range(200):
+                with DB() as c:
+                    r = c.execute("SELECT * FROM recurring WHERE active=1 AND next_date<=? AND (end_date IS NULL OR next_date<=end_date) "
+                                  "ORDER BY next_date, id LIMIT 1", (today(),)).fetchone()
+                    if not r:
+                        break
+                    make_recurring(c, get_settings(), r)
+                    out["made"] += 1
+            if not smtp_ready(s) or datetime.datetime.now().hour < to_int(s.get("remind_hour"), 9):
+                return out
+        with COMPANY_LOCK, DB() as c:  # switched off in the middle of sending: say so, but do not risk sending it twice
+            ago = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
+            c.execute("UPDATE mails SET status='failed', tries=?, note='Sending was interrupted. Ask the customer whether it arrived.' WHERE status='sending' AND updated_at<?", (MAX_TRIES, f"{ago:%Y-%m-%d %H:%M:%S}"))
+        skip, bad = set(), 0
+        while time.time() < stop and bad < 2:  # two failures in a row: the mail server has a problem, try again later
+            job = next_mail(cid, skip)
+            if not job:
+                break
+            skip.add(job[0])
+            err = send_mail_job(cid, *job)
+            bad = bad + 1 if err else 0
+            out["failed" if err else "sent"] += 1
+        return out
+    finally:
+        JOB_LOCK.release()
+
+
+def job_loop():
+    time.sleep(20)
+    while True:
+        try:
+            run_jobs()
+        except Exception:  # noqa
+            traceback.print_exc()
+        time.sleep(600)
+
+
+def api_jobs_run(h, q):
+    return run_jobs()
+
+
+def api_invoice_reminders(h, q, iid):
+    with DB() as c:
+        c.execute("UPDATE invoices SET no_reminders=? WHERE id=?", (0 if h.body().get("on") else 1, int(iid)))
+        return load_invoice(c, int(iid))
+
+
+def api_automation_here(h, q):
+    """This copy of the data takes over. Reminders start again from today."""
+    put_settings({"auto_home": home_id(), "remind_since": today()})
+    return api_automation(h, q)
+
+
+def api_automation(h, q):
+    """What was sent and what comes next, for Settings."""
+    s = get_settings()
+    t = today()
+    with DB() as c:
+        log = [{**dict(m), "customer_name": json.loads(m["customer_snapshot"] or "{}").get("name") or "—"} for m in c.execute(
+            "SELECT m.id, m.invoice_id, m.stage, m.status, m.email, m.note, m.updated_at, i.number, i.customer_snapshot FROM mails m "
+            "JOIN invoices i ON i.id=m.invoice_id ORDER BY m.updated_at DESC, m.id DESC LIMIT 10")]
+        nxt, no_email = [], 0
+        for inv in reminder_rows(c, s):
+            coming = [x for x in reminder_stages(inv, s) if t < x[1] <= shift_days(t, 14)]
+            now = due_reminder(inv, s)
+            if now and not c.execute("SELECT 1 FROM mails WHERE invoice_id=? AND stage=?", (inv["id"], now)).fetchone():
+                coming.insert(0, (now, t))
+            if not coming:
+                continue
+            if not contact_email(c, inv):
+                no_email += 1
+                continue
+            nxt += [{"date": d, "stage": x, "invoice_id": inv["id"], "number": inv["number"], "customer_name": inv["customer_name"]} for x, d in coming]
+    for m in log:
+        m.pop("customer_snapshot")
+    nxt.sort(key=lambda x: (x["date"], x["invoice_id"]))
+    return {"here": s.get("auto_home") in ("", home_id()), "smtp_ready": smtp_ready(s), "log": log, "next": nxt[:8], "next_count": len(nxt), "no_email": no_email}
+
+
 def version_tuple(v):
     return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4]) or (0,)
 
@@ -2424,6 +2807,16 @@ ROUTES = [
     ("POST", r"/api/invoices/(\d+)/email", api_invoice_email),
     ("POST", r"/api/email/test", api_email_test),
     ("POST", r"/api/email/connect", api_email_connect),
+    ("GET", r"/api/recurring", api_recurring_list),
+    ("POST", r"/api/recurring", api_recurring_save),
+    ("GET", r"/api/recurring/(\d+)", api_recurring_get),
+    ("PUT", r"/api/recurring/(\d+)", api_recurring_save),
+    ("DELETE", r"/api/recurring/(\d+)", api_recurring_delete),
+    ("POST", r"/api/recurring/(\d+)/active", api_recurring_active),
+    ("POST", r"/api/invoices/(\d+)/reminders", api_invoice_reminders),
+    ("GET", r"/api/automation", api_automation),
+    ("POST", r"/api/automation/here", api_automation_here),
+    ("POST", r"/api/jobs/run", api_jobs_run),
     ("POST", r"/api/open-url", api_open_url),
     ("GET", r"/api/export/(invoices|items|payments|customers)", api_export),
     ("GET", r"/api/update/check", api_update_check),
@@ -2578,6 +2971,10 @@ DOC_TEXT = {
         "do_note": "Sila semak barang semasa penghantaran. Tandatangan dan pulangkan satu salinan kepada kami.",
         "Issued by": "Dikeluarkan oleh", "Received in good order by": "Diterima dalam keadaan baik oleh",
         "sig_line": "Nama, tandatangan & cop syarikat", "Date:": "Tarikh:", "pay_for": "Bayaran untuk invois {n}",
+        "Unpaid": "Belum dibayar", "Partially paid": "Dibayar sebahagian", "Due": "Perlu dibayar", "Download PDF": "Muat turun PDF", "Copy": "Salin", "Copied": "Disalin",
+        "online_gone": "Halaman ini tidak lagi tersedia.", "online_gone2": "Minta pautan baharu daripada penghantar.",
+        "online_thanks": "Terima kasih, invois ini sudah dibayar sepenuhnya.", "online_void": "Invois ini telah dibatalkan. Tiada apa yang perlu dibayar.",
+        "online_paid_already": "Sudah bayar? Hantar slip bayaran kepada kami supaya kami boleh merekodkannya.",
         "Reg. No.": "No. Pendaftaran", "Tax ID": "No. Cukai (TIN)", "SST No.": "No. SST", "Passport": "Pasport",
     },
     "zh": {
@@ -2597,10 +2994,17 @@ DOC_TEXT = {
         "do_note": "收货时请检查货品，签名后将一份交回给我们。",
         "Issued by": "发货人", "Received in good order by": "收货人（货品完好）",
         "sig_line": "姓名、签名及公司盖章", "Date:": "日期：", "pay_for": "发票 {n} 付款",
+        "Unpaid": "未付款", "Partially paid": "部分付款", "Due": "到期日", "Download PDF": "下载 PDF", "Copy": "复制", "Copied": "已复制",
+        "online_gone": "这个页面已经不能查看。", "online_gone2": "请向发送人索取新的链接。",
+        "online_thanks": "谢谢，这张发票已经付清。", "online_void": "这张发票已作废，无需付款。",
+        "online_paid_already": "已经付款？请把付款凭证发给我们，方便我们登记。",
         "Reg. No.": "注册号", "Tax ID": "税号", "SST No.": "SST 注册号", "Passport": "护照",
     },
 }
-DOC_DEFAULTS = {"receipt_thanks": "We have received your payment. Please keep this receipt for your records.",
+DOC_DEFAULTS = {"online_gone": "This page is no longer available.", "online_gone2": "Please ask the sender for a new link.",
+                "online_thanks": "Thank you, this invoice is fully paid.", "online_void": "This invoice was cancelled. There is nothing to pay.",
+                "online_paid_already": "Already paid? Please send us the payment slip so that we can record it.",
+                "receipt_thanks": "We have received your payment. Please keep this receipt for your records.",
                 "do_note": "Please check the goods on delivery. Sign and return one copy to us.",
                 "sig_line": "Name, signature & company stamp", "pay_for": "Payment for invoice {n}",
                 "soa_note": "Please settle the outstanding balance. If you have already paid, thank you, and please ignore this statement."}
@@ -3730,6 +4134,7 @@ def main():
     if after_update:
         STATE["just_updated"] = True
     threading.Thread(target=cleanup_old_exe, daemon=True).start()
+    threading.Thread(target=job_loop, daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
     if sys.stdout:
         print(f"\n  {APP_NAME} {APP_VERSION} is running at {url}")
@@ -3867,7 +4272,7 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .icon-btn.del:hover{background:var(--red-soft);color:var(--red)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
 .card-h{display:flex;align-items:center;justify-content:space-between;padding:18px 20px 0;gap:10px}
-.card-h h3{font-size:15px;font-weight:650}
+.card-h h3{font-size:15px;font-weight:650;flex:0 1 auto;min-width:min-content;word-break:keep-all}
 .card-b{padding:18px 20px}
 .muted{color:var(--muted)}
 .chip{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:600;white-space:nowrap}
@@ -3960,6 +4365,12 @@ button.biz>svg{color:var(--faint);flex-shrink:0}
 .f label{font-size:12.5px;font-weight:600;color:var(--ink-2)}
 .f label em{color:var(--red);font-style:normal}
 .f .hint{font-size:12px;color:var(--muted)}
+.note-bar{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;border:1px solid #f3d9a4;background:#fffaf0;border-radius:14px;padding:14px 18px;margin-bottom:16px}.note-bar>div{flex:1 1 240px;min-width:0;display:grid;gap:3px}.note-bar span{font-size:13px;color:var(--ink-2)}.note-bar a:not(.btn){color:var(--accent);font-weight:600}
+.note-bar.bad{border-color:#f5c2c2;background:#fff6f6}
+.copy-row{display:flex;gap:8px}.copy-row .in{flex:1;min-width:0;font-size:13px;color:var(--ink-2)}.copy-row .btn{flex:none}
+.link-box{display:grid;gap:10px;border:1px solid var(--line);border-radius:12px;padding:14px;background:var(--accent-softer)}.link-box span{display:block;color:var(--muted);font-size:13px;margin-top:2px}
+.or{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px}.or::before,.or::after{content:"";flex:1;height:1px;background:var(--line)}
+#autoInfo .kv{gap:12px}#autoInfo .kv span:first-child{min-width:0;overflow-wrap:anywhere}#autoInfo .kv b{white-space:nowrap;font-weight:500}#autoInfo a{color:var(--ink)}#autoInfo .adv-t{margin:4px 0}
 .mail-p{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
 .mail-p button{min-height:44px;padding:8px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);font:inherit;font-size:13.5px;font-weight:600;cursor:pointer}
 @media (hover:hover){.mail-p button:hover{border-color:var(--accent)}}.mail-p button.on{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent);color:var(--accent)}
@@ -4262,6 +4673,8 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
   .t-cust tr{grid-template-areas:"name out" "con con" "act act"}
   .t-cust .c-name{grid-area:name}.t-cust .c-con{grid-area:con;padding-left:48px}.t-cust .c-con>div{overflow:hidden;text-overflow:ellipsis}
   .t-cust .c-cnt{display:none}.t-cust .c-out{grid-area:out;align-self:start}.t-cust .c-act{grid-area:act}
+  .t-rec tr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name amt" "ev st" "next act"}
+  .t-rec .c-name{grid-area:name}.t-rec .c-ev{grid-area:ev;font-size:13px}.t-rec .c-next{grid-area:next;font-size:13px;align-self:center;white-space:normal}.t-rec .c-amt{grid-area:amt}.t-rec .c-st{grid-area:st;text-align:right}.t-rec .c-act{grid-area:act}
   .t-item tr{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name price" "unit act"}
   .t-item .c-name{grid-area:name;white-space:normal;overflow-wrap:anywhere}.t-item .c-unit{grid-area:unit}.t-item .c-price{grid-area:price;align-self:start}.t-item .c-act{grid-area:act}
   /* invoice editor */
@@ -4291,6 +4704,8 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 <script>
 'use strict';
 const ICONS={
+ repeat:'<path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/>',
+ link:'<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.700 1.700"/><path d="M14 11a5 5 0 0 0-7.500-.5l-3 3a5 5 0 0 0 7 7l1.700-1.700"/>',
  quote:'<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6"/><path d="M9 16h4"/>',
  github:'<path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/>',
  dash:'<rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>',
@@ -4529,12 +4944,13 @@ async function boot(){
     if(st.migrated)setTimeout(()=>toast('Welcome to Eazy Invoice! Your Tommy Invoice data was moved over automatically.'),600);
     if(st.updated)setTimeout(()=>toast(`Updated to Eazy Invoice ${st.version}`),600);
     setTimeout(autoUpdateCheck,1500);
+    if(WEB)setTimeout(askJobs,3000);
   }catch(e){ if(!(e instanceof Locked)) $('#root').innerHTML=`<div class="loading">${esc(e.message)}</div>`; }
 }
 const drawer=on=>{const a=$('.app');if(a)a.classList.toggle('drawer',on)};  // phones: the side bar slides in
 document.addEventListener('keydown',e=>{if(e.key==='Escape')drawer(false)});
 function renderShell(){
-  const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['quotes','quote','Quotations'],['customers','users','Customers'],['items','box','Items'],['reports','chart','Reports']];
+  const nav=[['dashboard','dash','Dashboard'],['invoices','file','Invoices'],['quotes','quote','Quotations'],['customers','users','Customers'],['recurring','repeat','Recurring'],['items','box','Items'],['reports','chart','Reports']];
   $('#root').innerHTML=`<div class="app">
   <div class="scrim" id="scrim"></div>
   <aside class="side" id="side">
@@ -4650,8 +5066,8 @@ async function route(){
   const p=h.split('?')[0].split('/');
   const qs=new URLSearchParams(h.split('?')[1]||'');
   $$('[data-nav]').forEach(a=>a.classList.toggle('on',a.dataset.nav===p[0]));
-  $('#tabMore').classList.toggle('on',['items','reports','settings'].includes(p[0]));drawer(false);
-  $('.app').classList.toggle('focus',p[1]==='new'||p[2]==='edit');  // phones: only the save bar while editing
+  $('#tabMore').classList.toggle('on',['recurring','items','reports','settings'].includes(p[0]));drawer(false);
+  $('.app').classList.toggle('focus',p[1]==='new'||p[2]==='edit'||p[0]==='recurring'&&!!p[1]);  // phones: only the save bar while editing
   $('#main').innerHTML='<div class="loading"><span class="spin"></span></div>';
   window.scrollTo(0,0);
   try{
@@ -4664,6 +5080,9 @@ async function route(){
     else if(p[0]==='quotes'&&p[1]&&p[2]==='edit') await pgEditor(+p[1],null,'quote');
     else if(p[0]==='quotes'&&p[1]) await pgQuoteView(+p[1]);
     else if(p[0]==='quotes') await pgQuotes(qs);
+    else if(p[0]==='recurring'&&p[1]==='new') await pgEditor(null,qs,'recurring');
+    else if(p[0]==='recurring'&&p[1]) await pgEditor(+p[1],null,'recurring');
+    else if(p[0]==='recurring') await pgRecurring();
     else if(p[0]==='customers') await pgCustomers(qs);
     else if(p[0]==='items') await pgItems(qs);
     else if(p[0]==='reports') await pgReports();
@@ -4683,6 +5102,7 @@ async function pgDashboard(){
   const max=Math.max(1,...d.monthly.map(m=>Math.max(m.received,m.invoiced)));
   const stat=(icon,bg,col,k,v,sub)=>`<div class="card stat"><div class="k"><i style="background:${bg};color:${col}">${ic(icon,16)}</i>${k}</div><div class="v">${v}</div><div class="d">${sub}</div></div>`;
   page(`${greet} 👋`,`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`,`
+   ${d.mail_failed.length?`<div class="note-bar bad"><div><b>${d.mail_failed.length===1?'1 automatic e-mail was not sent':d.mail_failed.length+' automatic e-mails were not sent'}</b><span>${d.mail_failed.slice(0,3).map(x=>`<a href="#/invoices/${x.id}" data-raw>${esc(x.number)}</a>`).join(', ')}</span><span>${esc(d.mail_failed[0].note)}</span></div><a class="btn sm" href="#/settings?sec=mail">Check e-mail settings</a></div>`:''}
    ${guideCard(d.guide,d.recent)}
    ${!s.invoice_count?`<div class="card"><div class="card-b">${emptyState('file','Your numbers will show up here','Once you create invoices you will see what is outstanding, overdue and paid — all in one place.',`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} Create your first invoice</a>`)}</div></div>`:`
    <div class="stats">
@@ -4825,32 +5245,41 @@ async function pgInvoices(qs){
 
 /* ------------------------------------------------------------------ invoice editor */
 async function pgEditor(id,qs,kind){
-  const Q=kind==='quote',base=Q?'/api/quotes':'/api/invoices',home=Q?'#/quotes':'#/invoices';  // the same editor makes quotations
+  // the same editor makes quotations and recurring invoices
+  const Q=kind==='quote',R=kind==='recurring',base=R?'/api/recurring':Q?'/api/quotes':'/api/invoices',home=R?'#/recurring':Q?'#/quotes':'#/invoices';
   const [customers,products]=await Promise.all([api('GET','/api/customers'),api('GET','/api/products')]);
   let inv;
   if(id){inv=await api('GET',base+'/'+id);if(Q)inv.due_date=inv.valid_until}
+  else if(R&&qs&&qs.get('from')){  // "Repeat this invoice"
+    inv=await api('GET','/api/invoices/'+(+qs.get('from')));
+    const d=inv.issue_date,tok=x=>monthToken(x,d);let k=1;while(addMonths(d,k)<today())k++;
+    Object.assign(inv,{every:'m1',next_date:addMonths(d,k),due_days:Math.max(0,daysBetween(d,inv.due_date||d)),end_date:'',auto_send:0,notes:tok(inv.notes),terms:tok(inv.terms),items:inv.items.map(i=>({...i,description:tok(i.description),details:tok(i.details)}))});
+  }
   else{
-    const n=await api('GET',Q?'/api/next-number?kind=quote':'/api/next-number');
-    inv={number:n.number,customer_id:qs&&qs.get('customer')||'',issue_date:today(),due_date:addDays(today(),Q?(S.quote_valid_days||30):(S.default_due_days||14)),status:'draft',
+    const n=R?{}:await api('GET',Q?'/api/next-number?kind=quote':'/api/next-number');
+    inv={number:n.number,every:'m1',next_date:today(),due_days:S.default_due_days||14,end_date:'',auto_send:0,customer_id:qs&&qs.get('customer')||'',issue_date:today(),due_date:addDays(today(),Q?(S.quote_valid_days||30):(S.default_due_days||14)),status:'draft',
       discount_type:'percent',discount_value:0,tax_label:S.tax_label||'Tax',tax_rate:parseFloat(S.default_tax_rate)||0,
       notes:S.default_notes||'',terms:S.default_terms||'',items:[]};
   }
   let items=(inv.items.length?inv.items:[{description:'',details:'',qty:1,unit_price:0}]).map(i=>({description:i.description,details:i.details||'',qty:String(i.qty),price:fromCents(i.unit_price),class_code:i.class_code||''}));
   const custOpts=()=>`<option value="">${customers.length?'Select a customer…':'No customers yet — add one'}</option>`+customers.map(c=>`<option value="${c.id}" ${String(c.id)===String(inv.customer_id)?'selected':''}>${esc(c.name)}${c.company&&c.company!==c.name?' — '+esc(c.company):''}</option>`).join('')
     +`<option value="__new">＋ Add a new customer…</option>`;
-  page(id?`Edit ${esc(inv.number)}`:Q?'New quotation':'New invoice','',`
+  page(R?(id?'Edit recurring invoice':'New recurring invoice'):id?`Edit ${esc(inv.number)}`:Q?'New quotation':'New invoice','',`
   <div class="card"><div class="card-b" style="padding:22px">
     <div class="row c4">
       <div class="f span2"><label>Customer <em>*</em></label><div style="display:flex;gap:8px"><select class="in" id="cust">${custOpts()}</select><button class="btn" id="newCust" title="New customer">${ic('plus',16)} New</button></div><div class="hint" id="custInfo"></div></div>
+      ${R?`${field('Repeats','every',inv.every,{type:'select',options:Object.entries(EVERY)})}${field('Next invoice date','next_date',inv.next_date,{type:'date'})}
+      ${field('Payment due (days)','due_days',inv.due_days,{type:'number',attrs:'min="0" max="365"'})}${field('Stop after (optional)','end_date',inv.end_date||'',{type:'date'})}
+      <div class="span2">${`<div class="opt"><div><b>Send by e-mail automatically</b><span>Off: the new invoice waits as a draft, so you can check it first.</span></div><label class="switch"><input type="checkbox" name="auto_send" ${inv.auto_send?'checked':''}><span></span></label></div>`}</div>`:`
       ${field(Q?'Quotation number':'Invoice number','number',inv.number,{req:1})}
       <div></div>
       ${field(Q?'Date':'Issue date','issue_date',inv.issue_date,{type:'date'})}
       ${field(Q?'Valid until':'Due date','due_date',inv.due_date,{type:'date'})}
       ${Q?field('Valid for','due_quick','',{type:'select',options:[['','Choose…'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days'],['90','90 days']]})
-        :field('Payment due in','due_quick','',{type:'select',options:[['','Choose…'],['0','On receipt'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days']]})}
+        :field('Payment due in','due_quick','',{type:'select',options:[['','Choose…'],['0','On receipt'],['7','7 days'],['14','14 days'],['30','30 days'],['60','60 days']]})}`}
     </div>
   </div></div>
-  <div class="card" style="margin-top:16px"><div class="card-h"><h3>Items</h3>${products.length?'<span class="muted" style="font-size:12.5px">Tip: start typing to pick a saved item</span>':''}</div><div class="card-b" style="overflow-x:auto">
+  <div class="card" style="margin-top:16px"><div class="card-h"><h3>Items</h3>${R?'<span class="muted" style="font-size:12.5px">Write {month} or {year}, and each invoice gets its own</span>':products.length?'<span class="muted" style="font-size:12.5px">Tip: start typing to pick a saved item</span>':''}</div><div class="card-b" style="overflow-x:auto">
     <table class="ed-items"><thead><tr><th></th><th style="min-width:260px">Description</th><th style="width:90px">Qty</th><th style="width:140px">Price (${esc(S.currency_symbol)})</th><th style="width:130px;text-align:right">Amount</th><th style="width:40px"></th></tr></thead><tbody id="rows"></tbody></table>
     <datalist id="prodList">${products.map(p=>`<option value="${esc(p.name)}">${money(p.price)}${p.unit?' / '+esc(p.unit):''}</option>`).join('')}</datalist>
     <button class="btn" id="addRow" style="margin-top:10px">${ic('plus',16)} Add line</button>
@@ -4868,10 +5297,10 @@ async function pgEditor(id,qs,kind){
       <div class="ln grand"><span>Total</span><span id="tTot"></span></div>
     </div></div>
   </div>
-  <div class="sticky-bar"><a class="btn ghost cancel" href="${id?home+'/'+id:home}" title="Cancel"><i class="m-only">${ic('x',19)}</i><span>Cancel</span></a>
-    ${inv.status==='draft'?`<button class="btn" id="saveDraft">Save as draft</button><button class="btn primary" id="saveSend">${ic('send',15)} Save &amp; mark as sent</button>`
+  <div class="sticky-bar"><a class="btn ghost cancel" href="${id&&!R?home+'/'+id:home}" title="Cancel"><i class="m-only">${ic('x',19)}</i><span>Cancel</span></a>
+    ${R?`<button class="btn primary" id="saveDraft">${ic('check',16)} Save</button>`:inv.status==='draft'?`<button class="btn" id="saveDraft">Save as draft</button><button class="btn primary" id="saveSend">${ic('send',15)} Save &amp; mark as sent</button>`
       :`<button class="btn primary" id="saveDraft">${ic('check',16)} Save changes</button>`}</div>`,
-  `<a href="${home}">${Q?'Quotations':'Invoices'}</a>${ic('right',13)}<span>${id?esc(inv.number):'New'}</span>`);
+  `<a href="${home}">${R?'Recurring invoices':Q?'Quotations':'Invoices'}</a>${ic('right',13)}<span>${R?(id?esc(inv.customer_name):'New'):id?esc(inv.number):'New'}</span>`);
 
   const custInfo=()=>{const c=customers.find(c=>String(c.id)===$('#cust').value);$('#custInfo').textContent=c?[c.email,c.phone].filter(Boolean).join(' · ')||'No contact details':''};
   const addCust=()=>customerModal(null,c=>{customers.push(c);inv.customer_id=c.id;$('#cust').innerHTML=custOpts();custInfo()});
@@ -4879,7 +5308,7 @@ async function pgEditor(id,qs,kind){
   $('#newCust').onclick=addCust;
   if(!customers.length&&!id)setTimeout(()=>customerModal(null,c=>{customers.push(c);inv.customer_id=c.id;$('#cust').innerHTML=custOpts();custInfo()},
     'Add your customer once. Next time, just pick them from the list.'),250);  // first invoice ever: start with the customer
-  $('[name=due_quick]').onchange=e=>{if(e.target.value!=='')$('[name=due_date]').value=addDays($('[name=issue_date]').value||today(),e.target.value)};
+  if(!R)$('[name=due_quick]').onchange=e=>{if(e.target.value!=='')$('[name=due_date]').value=addDays($('[name=issue_date]').value||today(),e.target.value)};
 
   const calc=()=>{
     let sub=0;items.forEach((it,i)=>{const a=Math.round((parseFloat(it.qty)||0)*toCents(it.price));sub+=a;const c=$(`#amt${i}`);if(c)c.textContent=money(a)});
@@ -4910,14 +5339,18 @@ async function pgEditor(id,qs,kind){
   ['dval','dtype','trate'].forEach(x=>$('#'+x).oninput=calc);
   const save=async(status,btn)=>{
     const dt=$('#dtype').value;
-    const body={customer_id:$('#cust').value,number:$('[name=number]').value,issue_date:$('[name=issue_date]').value,[Q?'valid_until':'due_date']:$('[name=due_date]').value,
+    const val=n=>$(`[name=${n}]`).value;
+    if(R&&$('[name=auto_send]').checked&&!(S.smtp_host&&S.has_smtp_pass))return toast('Connect your e-mail in Settings first, or turn off automatic sending.','err');
+    const body={customer_id:$('#cust').value,...(R?{every:val('every'),next_date:val('next_date'),due_days:+val('due_days')||0,end_date:val('end_date'),auto_send:$('[name=auto_send]').checked}
+      :{number:val('number'),issue_date:val('issue_date'),[Q?'valid_until':'due_date']:val('due_date')}),
       discount_type:dt,discount_value:dt==='fixed'?toCents($('#dval').value):parseFloat($('#dval').value)||0,tax_label:$('#tlabel').value,tax_rate:parseFloat($('#trate').value)||0,
       notes:$('[name=notes]').value,terms:$('[name=terms]').value,
       items:items.map(i=>({description:i.description,details:i.details,qty:parseFloat(i.qty)||0,unit_price:toCents(i.price),class_code:i.class_code||''}))};
     if(!Q)body.payment_info=$('[name=payment_info]').value;
     if(status)body.status=status;
     btn.disabled=true;
-    try{const r=await api(id?'PUT':'POST',id?base+'/'+id:base,body);toast(Q?(id?'Quotation saved':'Quotation created'):(id?'Invoice saved':'Invoice created'));location.hash=home+'/'+r.id}
+    try{const r=await api(id?'PUT':'POST',id?base+'/'+id:base,body);if(R){toast('Recurring invoice saved');if(WEB)api('POST','/api/jobs/run',{now:true}).catch(()=>{});location.hash=home;return}
+      toast(Q?(id?'Quotation saved':'Quotation created'):(id?'Invoice saved':'Invoice created'));location.hash=home+'/'+r.id}
     catch(e){fail(e)}finally{btn.disabled=false}
   };
   $('#saveDraft').onclick=e=>save(inv.status==='draft'?'draft':null,e.currentTarget);
@@ -4941,6 +5374,8 @@ async function pgView(id,qs){
       ${inv.status==='sent'&&!inv.paid_total?`<button data-act="draft">${ic('undo',16)} Back to draft</button>`:''}
       <button data-act="do">${ic('box',16)} Delivery order (PDF)</button>
       <button data-act="dup">${ic('copy',16)} Duplicate</button>
+      <button data-act="rep">${ic('repeat',16)} Repeat this invoice…</button>
+      ${WEB&&S.online_link==='1'&&st!=='draft'?`<button data-act="link">${ic('link',16)} Copy link for the customer</button><button data-act="newlink">${ic('refresh',16)} Replace the link…</button>`:''}
       ${inv.status!=='void'?`<button data-act="void">${ic('ban',16)} Mark as void</button>`:`<button data-act="sent">${ic('undo',16)} Restore invoice</button>`}
       <hr><button data-act="del" class="danger">${ic('trash',16)} Delete invoice</button></div></div>`,
   `<div class="view">
@@ -4959,6 +5394,11 @@ async function pgView(id,qs){
           <div style="display:flex"><button class="icon-btn" data-rcpt="${p.id}" title="Download receipt (PDF)">${ic('download',15)}</button><button class="icon-btn" data-rsend="${p.id}" title="Send receipt">${ic('send',15)}</button><button class="icon-btn del" data-delpay="${p.id}" title="Remove payment">${ic('trash',15)}</button></div></div>`).join('')
           :'<div class="muted" style="font-size:13px;padding:6px 0">No payments yet. When the customer pays, record it here and a receipt is created.</div>'}
       </div></div>
+      ${(inv.status==='sent'&&open&&S.remind_on==='1')||inv.mails.length||inv.viewed_at?`<div class="card"><div class="card-h"><h3>Follow-up</h3></div><div class="card-b" style="padding-top:10px">
+        ${inv.viewed_at?`<div class="kv"><span>Opened by the customer</span><b>${fmtUtc(inv.viewed_at)}</b></div>`:''}
+        ${inv.mails.map(m=>`<div class="kv"><span>${STAGE(m.stage)}</span><b>${m.status==='sent'?fmtUtc(m.updated_at):m.status==='failed'?'<span style="color:var(--red)">Not sent</span>':'Waiting'}</b></div>${m.status==='failed'?`<div class="muted" style="font-size:12.5px">${esc(m.note)}</div>`:''}`).join('')}
+        ${inv.status==='sent'&&open&&S.remind_on==='1'?`<div class="kv" style="align-items:center"><span>Automatic reminders</span><label class="switch"><input type="checkbox" id="remOn" ${inv.no_reminders?'':'checked'}><span></span></label></div>${inv.contact.email||inv.no_reminders?'':'<div class="muted" style="font-size:12.5px">This customer has no e-mail address, so no reminders are sent.</div>'}`:''}
+      </div></div>`:''}
       ${inv.einvoice_issues?`<div class="card"><div class="card-h"><h3>LHDN e-Invoice</h3>${inv.einvoice_issues.length?'<span class="chip s-partial">Details missing</span>':'<span class="chip s-paid">Details complete</span>'}</div><div class="card-b" style="padding-top:10px">
         ${inv.einvoice_issues.length?`<ul class="issues">${inv.einvoice_issues.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:'<div class="muted" style="font-size:13px">All the details MyInvois asks for are filled in.</div>'}
         <div class="hint muted" style="font-size:12px;margin-top:8px">Eazy Invoice collects these details for you. It does not submit to MyInvois.</div></div></div>`:''}
@@ -4967,6 +5407,7 @@ async function pgView(id,qs){
         <div class="muted" style="font-size:13px;white-space:pre-line;margin-top:4px">${esc([inv.customer.company,inv.contact.email,inv.contact.phone,inv.customer.address].filter(Boolean).join('\n'))}</div>
         <div class="kv" style="margin-top:10px"><span>Issued</span><b>${fmtDate(inv.issue_date)}</b></div>
         <div class="kv"><span>Due</span><b>${fmtDate(inv.due_date)}</b></div>
+        ${inv.recurring_id?`<div class="kv"><span>Made by</span><b><a href="#/recurring/${inv.recurring_id}" style="color:var(--accent)">Recurring invoice</a></b></div>`:''}
         ${inv.do_number?`<div class="kv"><span>Delivery order</span><b>${esc(inv.do_number)}</b></div>`:''}
         ${inv.quote?`<div class="kv"><span>From quotation</span><b><a href="#/quotes/${inv.quote.id}" style="color:var(--accent)">${esc(inv.quote.number)}</a></b></div>`:''}
       </div></div>
@@ -4985,7 +5426,7 @@ async function pgView(id,qs){
   };
   $('#pdfBtn').onclick=e=>savePdf(`/api/invoices/${id}/pdf`,pdfName(inv.number),e.currentTarget);
   const sendInv=()=>sendModal({title:st==='overdue'?'Send a reminder':'Send invoice '+inv.number,share:`/api/invoices/${id}/share`,pdf:`/api/invoices/${id}/pdf`,
-    email:`/api/invoices/${id}/email`,after:async()=>{if(inv.status==='draft'){await api('POST',`/api/invoices/${id}/shared`);toast('Marked as sent')}route()}});
+    email:`/api/invoices/${id}/email`,link:`/api/invoices/${id}/link`,after:async()=>{if(inv.status==='draft'){await api('POST',`/api/invoices/${id}/shared`);toast('Marked as sent')}route()}});
   const sb=$('#sendBtn');if(sb)sb.onclick=sendInv;
   const payModal=()=>modal({title:'Record payment',ok:'Save payment',body:`
     <div class="row c2">${field('Amount ('+S.currency_symbol+')','amount',fromCents(inv.balance),{req:1,attrs:'inputmode="decimal"'})}${field('Date','date',today(),{type:'date'})}</div>
@@ -4999,6 +5440,7 @@ async function pgView(id,qs){
   $$('[data-rsend]').forEach(b=>b.onclick=()=>{const p=inv.payments.find(x=>x.id==b.dataset.rsend);sendReceipt(p)});
   $$('[data-delpay]').forEach(b=>b.onclick=async()=>{if(!await confirmBox('Remove payment?','The invoice balance will go back up by this amount. Its receipt number will not be reused.','Remove'))return;
     try{await api('DELETE','/api/payments/'+b.dataset.delpay);toast('Payment removed');route()}catch(e){fail(e)}});
+  const ro2=$('#remOn');if(ro2)ro2.onchange=async()=>{try{await api('POST',`/api/invoices/${id}/reminders`,{on:ro2.checked});toast(ro2.checked?'Reminders on for this invoice':'Reminders off for this invoice')}catch(e){fail(e)}};
   const menu=$('#menu');
   $('#moreBtn').onclick=e=>{e.stopPropagation();menu.classList.toggle('open')};
   $$('[data-act]',menu).forEach(b=>b.onclick=async ev=>{
@@ -5009,6 +5451,10 @@ async function pgView(id,qs){
       else if(a==='do'){await savePdf(`/api/invoices/${id}/do`,'delivery-order.pdf',$('#moreBtn'));route()}
       else if(a==='void'){if(!await confirmBox('Mark as void?','Use this when an invoice was issued by mistake. It stays in your records but no longer counts as money owed.','Mark as void'))return;
         await api('POST',`/api/invoices/${id}/status`,{status:'void'});toast('Invoice voided');route()}
+      else if(a==='rep')location.hash='#/recurring/new?from='+id;
+      else if(a==='link')await copyText((await api('POST',`/api/invoices/${id}/link`)).url).then(()=>toast('Link copied'));
+      else if(a==='newlink'){if(!await confirmBox('Replace the link?','The old link stops working at once. Use this when it went to the wrong person.','Replace',false))return;
+        await api('POST',`/api/invoices/${id}/link`,{new:true});toast('The old link no longer works');route()}
       else if(a==='dup'){const r=await api('POST',`/api/invoices/${id}/duplicate`);toast('Copy created as draft');location.hash=`#/invoices/${r.id}/edit`}
       else if(a==='del'){if(!await confirmBox('Delete this invoice?',`${esc(inv.number)} and its payments will be permanently deleted. This cannot be undone.`))return;
         await api('DELETE','/api/invoices/'+id);toast('Invoice deleted');location.hash='#/invoices'}
@@ -5058,9 +5504,10 @@ async function savePdf(url,fname,btn){
     return true;
   }catch(err){fail(err);return false}finally{if(btn){btn.disabled=false;btn.innerHTML=old}}
 }
-async function sendModal({title,share,pdf,email,after}){
-  const sh=await api('GET',share);
+async function sendModal({title,share,pdf,email,link,after}){
+  const sh=await api('GET',share),url=WEB&&link&&S.online_link==='1'?(await api('POST',link)).url:'';
   const el=modal({title,wide:1,ok:'Done',cancel:'',body:`
+    ${url?`<div class="link-box"><div><b>Send a link</b><span>Paste it in any chat. The customer sees the invoice on the phone and can download the PDF.</span></div><div class="copy-row"><input class="in" readonly id="sUrl" value="${esc(url)}"><button class="btn" id="sCopy">${ic('copy',15)} Copy</button>${navigator.share?`<button class="btn primary" id="sShare">${ic('send',15)} Share</button>`:''}</div></div><div class="or">or send an e-mail</div>`:''}
     ${field('To','em_to',sh.email,{type:'email',ph:'customer@email.com'})}
     ${field('Subject','em_sub',sh.subject)}
     ${field('Message','em_body',sh.message,{type:'textarea',attrs:'rows="9"'})}
@@ -5071,6 +5518,9 @@ async function sendModal({title,share,pdf,email,after}){
   $('[data-ok]',el).className='btn';
   let acted=false;
   const done=async()=>{if(acted)return;acted=true;try{after&&await after()}catch(e){fail(e)}};
+  const cp=$('#sCopy',el);if(cp){$('#sUrl',el).onclick=e=>e.target.select();
+    cp.onclick=()=>copyText(url).then(()=>{toast('Link copied');done()},fail);
+    const sr=$('#sShare',el);if(sr)sr.onclick=()=>navigator.share({text:sh.subject,url}).then(done,e=>{if(e.name!=='AbortError')fail(new Error('Could not share. Copy the link instead.'))})}
   $('#sPdf',el).onclick=e=>savePdf(pdf,sh.pdf_name,e.currentTarget);
   const se=$('#sEm',el);if(se)se.onclick=async e=>{const b=e.currentTarget;b.disabled=true;const o=b.innerHTML;b.innerHTML='<span class="spin"></span> Sending…';
     try{await api('POST',email,{to:$('[name=em_to]',el).value,subject:$('[name=em_sub]',el).value,body:$('[name=em_body]',el).value});toast('E-mail sent');el.remove();acted=false;done()}
@@ -5409,6 +5859,78 @@ async function pgItems(qs){
     try{await api('DELETE','/api/products/'+b.dataset.del);toast('Item deleted');route()}catch(e){fail(e)}});
 }
 
+/* ------------------------------------------------------------------ recurring invoices and reminders */
+const EVERY={w1:'Every week',w2:'Every 2 weeks',m1:'Every month',m2:'Every 2 months',m3:'Every 3 months',m6:'Every 6 months',m12:'Every year'};
+const STAGE=x=>x==='invoice'?'Invoice':x==='before'?'Before the due date':x==='due'?'On the due date':'Overdue reminder';
+const fmtUtc=t=>{if(!t)return '';const d=new Date(t.replace(' ','T')+'Z');return `${fmtDate(iso(d))}, ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`};
+const addMonths=(s,n)=>{const [y,m,d]=s.split('-').map(Number),t=new Date(y,m-1+n,1);return iso(new Date(t.getFullYear(),t.getMonth(),Math.min(d,lastDay(t.getFullYear(),t.getMonth()+1))))};
+const FULL_MONTHS=[['January','February','March','April','May','June','July','August','September','October','November','December'],['Januari','Februari','Mac','April','Mei','Jun','Julai','Ogos','September','Oktober','November','Disember']];
+// "Rent December 2026" on the invoice of that month becomes "Rent {month}", so that every new invoice names its own month
+function monthToken(txt,d){
+  if(!txt||!d)return txt||'';const [y,m]=d.split('-').map(Number);
+  return [...FULL_MONTHS.map(l=>`${l[m-1]} ${y}`),`${y}年${m}月`].reduce((t,x)=>t.split(x).join('{month}'),txt);
+}
+async function copyText(txt){
+  try{await navigator.clipboard.writeText(txt)}
+  catch(e){const t=document.createElement('textarea');t.value=txt;t.style.cssText='position:fixed;opacity:0';(document.querySelector('.overlay')||document.body).appendChild(t);t.select();const ok=document.execCommand('copy');t.remove();if(!ok)throw new Error('Could not copy. Select the text and copy it yourself.')}
+}
+const hereNote=()=>`<div class="note-bar"><div><b>Automatic tasks are paused here</b><span>This data came from another computer or website. Turn it on here only if the other one no longer runs, otherwise customers get everything twice.</span></div><button class="btn sm" id="takeOver">Run here</button></div>`;
+function bindHere(){const b=$('#takeOver');if(b)b.onclick=async()=>{try{await api('POST','/api/automation/here');toast('Automatic tasks now run here');route()}catch(e){fail(e)}}}
+async function pgRecurring(){
+  const d=await api('GET','/api/recurring'),list=d.rows;
+  page('Recurring invoices',`<a class="btn primary" href="#/recurring/new">${ic('plus',16)} New recurring invoice</a>`,`${d.here||!list.length?'':hereNote()}<div class="card">${!list.length?emptyState('repeat','Nothing repeats yet','For rent, monthly fees and maintenance: set it up once, and the invoice is made on its date. It can be sent by e-mail too.',`<a class="btn primary" href="#/recurring/new">${ic('plus',16)} New recurring invoice</a>`):
+   `<div class="tbl-wrap"><table class="tbl t-rec"><thead><tr><th>Customer</th><th>Repeats</th><th>Next invoice</th><th class="r">Amount</th><th>Status</th><th class="r" style="width:120px"></th></tr></thead><tbody>
+   ${list.map(x=>`<tr class="click" data-go="#/recurring/${x.id}"><td class="c-name"><div class="strong cut">${esc(x.customer_name)}</div><div class="muted cut" style="font-size:12.5px">${esc(x.items[0].description)}</div></td>
+     <td class="c-ev">${EVERY[x.every]}</td><td class="c-next muted">${x.ended?'':`<span class="ml">Next invoice</span> ${fmtDate(x.next_date)}`}</td><td class="r strong c-amt">${money(x.total)}</td>
+     <td class="c-st">${x.ended?'<span class="chip s-draft">Ended</span>':x.active?`<span class="chip s-paid">${x.auto_send?'Sent automatically':'Saved as draft'}</span>`:'<span class="chip s-draft">Paused</span>'}</td>
+     <td class="r c-act">${x.ended?'':`<button class="btn sm" data-pause="${x.id}">${x.active?'Pause':'Resume'}</button>`}<button class="icon-btn del" data-del="${x.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`}</div>`);
+  bindHere();bindRows();
+  $$('[data-pause]').forEach(b=>b.onclick=async e=>{e.stopPropagation();const x=list.find(y=>y.id==b.dataset.pause);
+    try{await api('POST',`/api/recurring/${x.id}/active`,{active:!x.active});toast(x.active?'Paused':'Resumed');route()}catch(err){fail(err)}});
+  $$('[data-del]').forEach(b=>b.onclick=async e=>{e.stopPropagation();if(!await confirmBox('Delete this recurring invoice?','No new invoices are made. The ones already made stay.'))return;
+    try{await api('DELETE','/api/recurring/'+b.dataset.del);toast('Recurring invoice deleted');route()}catch(err){fail(err)}});
+}
+// Settings: saved as soon as something is changed
+function autoCard(sw){
+  const sel=(name,opts)=>`<select class="in" data-auto="${name}">${opts.map(o=>`<option value="${o[0]}" ${o[0]===S[name]?'selected':''}>${o[1]}</option>`).join('')}</select>`;
+  const days=n=>n===1?'1 day':n+' days';
+  return `<div class="card set-sec" id="auto"><div class="card-h"><div><h3>Automatic reminders</h3><div class="desc">Customers who have not paid get a friendly e-mail with the invoice attached. You do not have to do anything.</div></div></div><div class="card-b">
+    ${sw('remind_on',S.remind_on==='1','Send reminders automatically','Counts from the day you turn it on. Nothing is sent about older due dates, and reminders stop when you record the payment.')}
+    <div id="remBox" ${S.remind_on==='1'?'':'hidden'}><div class="row c2">
+      <div class="f"><label>Before the due date</label>${sel('remind_before',[['0','No reminder'],...[1,2,3,5,7,14].map(n=>[String(n),days(n)+' before'])])}</div>
+      <div class="f"><label>On the due date</label>${sel('remind_due',[['1','Send a reminder'],['0','No reminder']])}</div>
+      <div class="f"><label>When it is overdue</label>${sel('remind_every',[['0','No reminder'],...[3,5,7,14,30].map(n=>[String(n),'Every '+days(n)])])}</div>
+      <div class="f"><label>Overdue reminders per invoice</label>${sel('remind_max',[1,2,3,4,5,8,10].map(n=>[String(n),'At most '+n]))}</div>
+      <div class="f"><label>Send from</label>${sel('remind_hour',[7,8,9,10,11,12,14,16,18].map(n=>[String(n),String(n).padStart(2,'0')+':00']))}</div></div></div>
+    ${WEB?sw('online_link',S.online_link==='1','Online page for each invoice','Messages to customers get a link. They can view the invoice on their phone, download the PDF and copy your payment details. Only people with the link can open it.'):''}
+    <div id="autoInfo"></div></div></div>`;
+}
+async function drawAuto(){
+  let d;try{d=await api('GET','/api/automation')}catch(e){return}
+  const box=$('#autoInfo');if(!box)return;
+  const line=(l,r)=>`<div class="kv"><span>${l}</span><b>${r}</b></div>`,who=x=>`<a href="#/invoices/${x.invoice_id}" data-raw>${esc(x.number)} · ${esc(x.customer_name)}</a>`;
+  box.innerHTML=(d.here?'':hereNote())
+    +(S.remind_on==='1'?`<div class="adv-t">Next 14 days</div>${d.next.length?d.next.map(x=>line(who(x),fmtDate(x.date))).join('')+(d.next_count>d.next.length?`<div class="muted" style="font-size:13px">and ${d.next_count-d.next.length} more</div>`:''):'<div class="muted" style="font-size:13px">No reminders planned.</div>'}
+      ${d.no_email?`<div class="muted" style="font-size:13px;margin-top:6px">${d.no_email} more without a customer e-mail address: no reminder is sent.</div>`:''}`:'')
+    +(d.log.length?`<div class="adv-t" style="margin-top:14px">Last automatic e-mails</div>${d.log.map(x=>line(who(x),x.status==='sent'?fmtUtc(x.updated_at):x.status==='failed'?'<span style="color:var(--red)">Failed</span>':'Waiting')).join('')}`:'')
+    +(WEB?`<details class="mail-man" style="margin-top:8px" ${d.cron.last?'':'open'}><summary>${d.cron.last?'Runs on time':'Run on time, also when nobody opens the site'}</summary><div>
+      <div class="muted" style="font-size:13px">${d.cron.last?`Last run: ${fmtUtc(new Date(d.cron.last*1000).toISOString().slice(0,19).replace('T',' '))}`:'Without this, reminders and recurring invoices wait until you open Eazy Invoice.'}</div>
+      <div class="f"><label>One command for the terminal of your server</label><div class="copy-row"><input class="in" readonly id="cronCmd" value="${esc(cronCmd(d.cron.url))}"><button class="btn" type="button" id="cronCopy">${ic('copy',15)} Copy</button></div>
+      <div class="hint">Or add a cron job in your hosting panel that opens this address every 15 minutes. Keep it private.</div><input class="in" readonly value="${esc(d.cron.url)}" onclick="this.select()"></div></div></details>`:`<div class="muted" style="font-size:13px;margin-top:10px">Reminders and recurring invoices run while Eazy Invoice is open on this computer.</div>`);
+  bindHere();
+  const c=$('#cronCopy');if(c)c.onclick=()=>copyText($('#cronCmd').value).then(()=>toast('Copied'),fail);
+}
+const cronCmd=u=>`(crontab -l 2>/dev/null | grep -vF '${u}'; echo '*/15 * * * * curl -fsS "${u}" >/dev/null 2>&1') | crontab -`;
+function bindAuto(){
+  const save=async(k,v)=>{try{S=await api('PUT','/api/settings',{[k]:v});toast('Settings saved');drawAuto()}catch(e){fail(e)}};
+  $$('[data-auto]').forEach(x=>x.onchange=()=>save(x.dataset.auto,x.value));
+  $('[name=remind_on]').onchange=async e=>{const on=e.target.checked;
+    if(on&&!(S.smtp_host&&S.has_smtp_pass)){e.target.checked=false;toast('Connect your e-mail first, then turn on reminders.','err');$('#mail').scrollIntoView({behavior:'smooth'});return}
+    await save('remind_on',on?'1':'0');$('#remBox').hidden=S.remind_on!=='1'};
+  const o=$('[name=online_link]');if(o)o.onchange=()=>save('online_link',o.checked?'1':'0');
+  drawAuto();
+}
+
 /* ------------------------------------------------------------------ settings */
 const CURRENCIES=[['MYR','RM','Malaysian Ringgit'],['SGD','S$','Singapore Dollar'],['USD','$','US Dollar'],['EUR','€','Euro'],['GBP','£','British Pound'],['CNY','¥','Chinese Yuan'],
  ['HKD','HK$','Hong Kong Dollar'],['TWD','NT$','New Taiwan Dollar'],['AUD','A$','Australian Dollar'],['IDR','Rp','Indonesian Rupiah'],['THB','฿','Thai Baht'],['PHP','₱','Philippine Peso'],['JPY','¥','Japanese Yen'],['INR','₹','Indian Rupee']];
@@ -5428,7 +5950,7 @@ async function pgSettings(){
   S=await api('GET','/api/settings');let logo=S.logo;
   const ei=S.einvoice_enabled==='1';
   const sw=(name,on,title,desc)=>`<div class="opt"><div><b>${title}</b><span>${desc}</span></div><label class="switch"><input type="checkbox" name="${name}" ${on?'checked':''}><span></span></label></div>`;
-  page('Settings','',`<div class="set-grid"><nav class="set-nav"><a href="javascript:void 0" data-to="biz">Business profile</a><a href="javascript:void 0" data-to="inv">Invoices &amp; numbering</a><a href="javascript:void 0" data-to="mail">E-mail sending</a><a href="javascript:void 0" data-to="lang">Language</a><a href="javascript:void 0" data-to="look">Appearance</a><a href="javascript:void 0" data-to="cos">Companies</a><a href="javascript:void 0" data-to="sec">Security</a><a href="javascript:void 0" data-to="data">Data &amp; export</a><a href="javascript:void 0" data-to="about">Updates &amp; help</a></nav>
+  page('Settings','',`<div class="set-grid"><nav class="set-nav"><a href="javascript:void 0" data-to="biz">Business profile</a><a href="javascript:void 0" data-to="inv">Invoices &amp; numbering</a><a href="javascript:void 0" data-to="mail">E-mail sending</a><a href="javascript:void 0" data-to="lang">Language</a><a href="javascript:void 0" data-to="look">Appearance</a><a href="javascript:void 0" data-to="auto">Automatic reminders</a><a href="javascript:void 0" data-to="cos">Companies</a><a href="javascript:void 0" data-to="sec">Security</a><a href="javascript:void 0" data-to="data">Data &amp; export</a><a href="javascript:void 0" data-to="about">Updates &amp; help</a></nav>
   <div id="setForm">
    <div class="card set-sec" id="biz"><div class="card-h"><div><h3>Business profile</h3><div class="desc">Shown at the top of every invoice, receipt and delivery order.</div></div></div><div class="card-b">
      <div class="f"><label>Logo</label><div class="logo-drop"><div class="prev" id="logoPrev">${logo?`<img src="${esc(logo)}">`:ic('image',22)}</div>
@@ -5468,6 +5990,7 @@ async function pgSettings(){
    <div class="save-row"><button class="btn primary" id="saveSet">${ic('check',16)} Save settings</button></div>
   </div>
    <div></div><div>
+   ${autoCard(sw)}
    <div class="card set-sec" id="cos"><div class="card-h"><div><h3>Companies</h3><div class="desc">Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.</div></div>
      <button class="btn sm" id="coAdd">${ic('plus',14)} Add a company</button></div><div class="card-b"><div id="coList"><span class="spin"></span></div></div></div>
    <div class="card set-sec" id="sec"><div class="card-h"><div><h3>Security</h3><div class="desc">${WEB?'Your login for this website. Use a password that is hard to guess, because this page is on the internet.':S.has_password?'A password is required each time you open Eazy Invoice.':'No password — anyone using this computer can open Eazy Invoice.'}</div></div>${S.has_password?'<span class="chip s-paid">Protected</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
@@ -5508,7 +6031,7 @@ async function pgSettings(){
     const langBefore=S.lang||'en';
     try{await saveAll();if((S.lang||'en')!==langBefore){location.reload();return}toast('Settings saved');renderShell();route()}catch(err){fail(err)}finally{btn.disabled=false}
   };
-  bindMail(saveAll);
+  bindMail(saveAll);bindAuto();
   const ct=$('[name=close_to_tray]');if(ct)ct.onchange=async e=>{try{S=await api('PUT','/api/settings',{close_to_tray:e.target.checked?'1':'0'});toast(e.target.checked?'Closing the window keeps Eazy Invoice in the tray':'Closing the window quits Eazy Invoice')}catch(err){fail(err)}};
   $('[name=update_check]').onchange=async e=>{try{S=await api('PUT','/api/settings',{update_check:e.target.checked?'1':'0'});toast(e.target.checked?'Automatic update checks on':'Automatic update checks off')}catch(err){fail(err)}};
   $('#updBtn').onclick=e=>checkUpdatesNow(e.currentTarget);
@@ -5544,6 +6067,8 @@ function exportCsv(kind){
 // A new version pops up once per version per run; "Later" leaves the sidebar card. Never interrupts an open
 // dialog or invoice editing: then it waits for the next page change.
 let updInfo=null,updPopped='';
+const askJobs=()=>api('POST','/api/jobs/run').catch(()=>{});  // reminders and recurring invoices that are due
+if(WEB)setInterval(()=>{if(S&&S.version&&!document.hidden)askJobs()},900000);
 async function autoUpdateCheck(){
   try{const u=await api('GET','/api/update/check?auto=1');if(u.available){updInfo=u;showUpdBadge();maybePopUpd()}}catch(e){}
 }
@@ -5629,7 +6154,7 @@ function craterImport(){
           const li=(t,l)=>l.length?`<li><span>${t}</span> <span data-raw>${few(l)}</span></li>`:'';
           const notes=li('These numbers were used twice in Crater, so an ending was added:',names('renamed'))+li('Compare these with Crater, the amounts do not add up there:',names('check'))
             +(un?`<li>Payments without an invoice are written in the notes of the customer.</li>`:'')
-            +(sum('expenses')?'<li>Expenses are not copied. Eazy Invoice does not have them.</li>':'')+(sum('recurring_invoices')?'<li>Recurring invoice schedules are not copied. The invoices they made are.</li>':'')
+            +(sum('expenses')?'<li>Expenses are not copied. Eazy Invoice does not have them.</li>':'')+(sum('recurring_invoices')?'<li>Recurring invoice schedules are not copied, the invoices they made are. Set up the schedules again under Recurring.</li>':'')
             +'<li>Add your logo and payment details in Settings.</li>';
           const go=()=>{location.hash='#/dashboard';location.reload()};
           const done=modal({title:all?'Import finished':'Import finished, please compare',ok:'Open Eazy Invoice',cancel:'',onOk:()=>{go();return false},
@@ -7043,8 +7568,8 @@ TRX.ms.push([/^The message is filled in and (.+) is copied for you\.$/,"Mesej su
 TRX.zh.push([/^The message is filled in and (.+) is copied for you\.$/,"信息已填好，$1 也已经帮你复制好。"]);
 Object.assign(TR.ms,{"Send it by e-mail": "Hantar melalui e-mel", "Printed on every new invoice and added to e-mail messages.": "Dicetak pada setiap invois baharu dan ditambah dalam mesej e-mel.", "Send it by e-mail — it's marked as sent automatically.": "Hantar melalui e-mel — ia ditanda sebagai dihantar secara automatik.", "e.g. 012-345 6789": "cth. 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "Invois, resit, nota penghantaran dan mesej e-mel.", "By e-mail or as a PDF.": "Melalui e-mel atau sebagai PDF.", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "RM, SST, butiran e-Invois LHDN dan DuitNow tersedia. Tiada akaun, tiada awan — data anda kekal di komputer ini."});
 Object.assign(TR.zh,{"Send it by e-mail": "用电邮发送", "Printed on every new invoice and added to e-mail messages.": "会印在每张新发票上，也会加进电邮信息里。", "Send it by e-mail — it's marked as sent automatically.": "用电邮发送——发送后会自动标记为已发送。", "e.g. 012-345 6789": "例如 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "发票、收据、送货单和电邮信息。", "By e-mail or as a PDF.": "用电邮发送，或存成 PDF。", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "内置 RM、SST、LHDN 电子发票资料和 DuitNow。不用注册账号，不用云端——资料只存在这台电脑里。"});
-Object.assign(TR.ms,{"Payments": "Bayaran", "Import from Crater…": "Import dari Crater…", "Import from Crater": "Import dari Crater", "Using Crater now? Bring all your invoices over": "Guna Crater sekarang? Bawa semua invois anda ke sini", "Check": "Semak", "Customers, items, invoices, payments and estimates are copied here. Crater is only read, nothing in it changes.": "Pelanggan, item, invois, bayaran dan sebut harga disalin ke sini. Crater hanya dibaca, tiada apa-apa di dalamnya berubah.", "Open Crater's folder in your hosting file manager.": "Buka folder Crater dalam pengurus fail hosting anda.", "Open the file named": "Buka fail bernama", "and copy everything in it.": "dan salin semua isinya.", "Paste it here:": "Tampal di sini:", "Only the lines that start with DB_ are used, once, to read Crater. They are not saved.": "Hanya baris yang bermula dengan DB_ digunakan, sekali sahaja, untuk membaca Crater. Ia tidak disimpan.", "Found in Crater": "Dijumpai dalam Crater", "Import all": "Import semua", "Importing…": "Sedang mengimport…", "It goes into the company that is open now, which is still empty.": "Ia masuk ke syarikat yang sedang dibuka, yang masih kosong.", "It is added as a new company. What you have here now does not change.": "Ia ditambah sebagai syarikat baharu. Data sedia ada di sini tidak berubah.", "Total invoiced": "Jumlah diinvois", "Still to be paid": "Belum dibayar", "These numbers were used twice in Crater, so an ending was added:": "Nombor ini digunakan dua kali dalam Crater, jadi hujungnya ditambah:", "Compare these with Crater, the amounts do not add up there:": "Bandingkan ini dengan Crater, jumlahnya tidak sepadan di sana:", "Payments without an invoice are written in the notes of the customer.": "Bayaran tanpa invois ditulis dalam nota pelanggan.", "Expenses are not copied. Eazy Invoice does not have them.": "Perbelanjaan tidak disalin. Eazy Invoice tiada fungsi itu.", "Recurring invoice schedules are not copied. The invoices they made are.": "Jadual invois berulang tidak disalin. Invois yang telah dibuat disalin.", "Add your logo and payment details in Settings.": "Tambah logo dan butiran bayaran anda di Tetapan.", "Import finished": "Import selesai", "Import finished, please compare": "Import selesai, sila bandingkan", "Open Eazy Invoice": "Buka Eazy Invoice", "All totals are the same as in Crater.": "Semua jumlah sama seperti dalam Crater.", "Some totals differ from Crater.": "Sebahagian jumlah berbeza daripada Crater.", "DB_DATABASE and DB_USERNAME were not found. Copy the whole .env file of Crater.": "DB_DATABASE dan DB_USERNAME tidak dijumpai. Salin keseluruhan fail .env Crater.", "Only Crater with a MySQL or MariaDB database can be imported.": "Hanya Crater dengan pangkalan data MySQL atau MariaDB boleh diimport.", "This needs the PHP extension \"pdo_mysql\". Turn it on in your hosting control panel.": "Ini memerlukan sambungan PHP \"pdo_mysql\". Hidupkannya di panel kawalan hosting anda.", "This Crater is too old. Update it to version 6 first, then try again.": "Crater ini terlalu lama. Kemas kini ke versi 6 dahulu, kemudian cuba lagi.", "This is not a Crater database.": "Ini bukan pangkalan data Crater.", "There is nothing to bring over: this Crater has no customers and no invoices.": "Tiada apa-apa untuk dibawa: Crater ini tiada pelanggan dan tiada invois."});
-Object.assign(TR.zh,{"Payments": "收款", "Import from Crater…": "从 Crater 导入…", "Import from Crater": "从 Crater 导入", "Using Crater now? Bring all your invoices over": "现在用 Crater？把旧发票全部搬过来", "Check": "检查", "Customers, items, invoices, payments and estimates are copied here. Crater is only read, nothing in it changes.": "客户、产品、发票、收款和报价单都会复制过来。只读取 Crater，不会改动里面任何东西。", "Open Crater's folder in your hosting file manager.": "在主机的文件管理器打开 Crater 的文件夹。", "Open the file named": "打开这个文件：", "and copy everything in it.": "，复制里面的全部内容。", "Paste it here:": "贴在这里：", "Only the lines that start with DB_ are used, once, to read Crater. They are not saved.": "只会用到 DB_ 开头的几行，用来读取 Crater，用完不保存。", "Found in Crater": "在 Crater 找到的资料", "Import all": "全部导入", "Importing…": "正在导入…", "It goes into the company that is open now, which is still empty.": "会放进现在打开的公司（里面还没有资料）。", "It is added as a new company. What you have here now does not change.": "会加成一家新公司，你现在这里的资料不会变。", "Total invoiced": "发票总额", "Still to be paid": "还没收的", "These numbers were used twice in Crater, so an ending was added:": "这些号码在 Crater 里重复了，所以后面加了编号：", "Compare these with Crater, the amounts do not add up there:": "这几张请和 Crater 对一下，那边的金额本身加起来不对：", "Payments without an invoice are written in the notes of the customer.": "没有对应发票的收款，已写进该客户的备注。", "Expenses are not copied. Eazy Invoice does not have them.": "支出记录没有搬过来，Eazy Invoice 没有这个功能。", "Recurring invoice schedules are not copied. The invoices they made are.": "定期发票的设定没有搬过来，但已经开出的发票都在。", "Add your logo and payment details in Settings.": "请到设置里加上 Logo 和收款资料。", "Import finished": "导入完成", "Import finished, please compare": "导入完成，请核对", "Open Eazy Invoice": "打开 Eazy Invoice", "All totals are the same as in Crater.": "所有总额都和 Crater 一样。", "Some totals differ from Crater.": "有些总额和 Crater 不一样。", "DB_DATABASE and DB_USERNAME were not found. Copy the whole .env file of Crater.": "找不到 DB_DATABASE 和 DB_USERNAME，请复制 Crater 的整个 .env 文件。", "Only Crater with a MySQL or MariaDB database can be imported.": "只支持使用 MySQL 或 MariaDB 数据库的 Crater。", "This needs the PHP extension \"pdo_mysql\". Turn it on in your hosting control panel.": "需要 PHP 扩展 “pdo_mysql”，请在主机控制面板打开它。", "This Crater is too old. Update it to version 6 first, then try again.": "这个 Crater 版本太旧，请先更新到第 6 版再试。", "This is not a Crater database.": "这不是 Crater 的数据库。", "There is nothing to bring over: this Crater has no customers and no invoices.": "没有东西可以搬：这个 Crater 里没有客户，也没有发票。"});
+Object.assign(TR.ms,{"Payments": "Bayaran", "Import from Crater…": "Import dari Crater…", "Import from Crater": "Import dari Crater", "Using Crater now? Bring all your invoices over": "Guna Crater sekarang? Bawa semua invois anda ke sini", "Check": "Semak", "Customers, items, invoices, payments and estimates are copied here. Crater is only read, nothing in it changes.": "Pelanggan, item, invois, bayaran dan sebut harga disalin ke sini. Crater hanya dibaca, tiada apa-apa di dalamnya berubah.", "Open Crater's folder in your hosting file manager.": "Buka folder Crater dalam pengurus fail hosting anda.", "Open the file named": "Buka fail bernama", "and copy everything in it.": "dan salin semua isinya.", "Paste it here:": "Tampal di sini:", "Only the lines that start with DB_ are used, once, to read Crater. They are not saved.": "Hanya baris yang bermula dengan DB_ digunakan, sekali sahaja, untuk membaca Crater. Ia tidak disimpan.", "Found in Crater": "Dijumpai dalam Crater", "Import all": "Import semua", "Importing…": "Sedang mengimport…", "It goes into the company that is open now, which is still empty.": "Ia masuk ke syarikat yang sedang dibuka, yang masih kosong.", "It is added as a new company. What you have here now does not change.": "Ia ditambah sebagai syarikat baharu. Data sedia ada di sini tidak berubah.", "Total invoiced": "Jumlah diinvois", "Still to be paid": "Belum dibayar", "These numbers were used twice in Crater, so an ending was added:": "Nombor ini digunakan dua kali dalam Crater, jadi hujungnya ditambah:", "Compare these with Crater, the amounts do not add up there:": "Bandingkan ini dengan Crater, jumlahnya tidak sepadan di sana:", "Payments without an invoice are written in the notes of the customer.": "Bayaran tanpa invois ditulis dalam nota pelanggan.", "Expenses are not copied. Eazy Invoice does not have them.": "Perbelanjaan tidak disalin. Eazy Invoice tiada fungsi itu.", "Recurring invoice schedules are not copied, the invoices they made are. Set up the schedules again under Recurring.": "Jadual invois berulang tidak disalin, tetapi invois yang telah dibuat disalin. Tetapkan semula jadual di bawah Berulang.", "Add your logo and payment details in Settings.": "Tambah logo dan butiran bayaran anda di Tetapan.", "Import finished": "Import selesai", "Import finished, please compare": "Import selesai, sila bandingkan", "Open Eazy Invoice": "Buka Eazy Invoice", "All totals are the same as in Crater.": "Semua jumlah sama seperti dalam Crater.", "Some totals differ from Crater.": "Sebahagian jumlah berbeza daripada Crater.", "DB_DATABASE and DB_USERNAME were not found. Copy the whole .env file of Crater.": "DB_DATABASE dan DB_USERNAME tidak dijumpai. Salin keseluruhan fail .env Crater.", "Only Crater with a MySQL or MariaDB database can be imported.": "Hanya Crater dengan pangkalan data MySQL atau MariaDB boleh diimport.", "This needs the PHP extension \"pdo_mysql\". Turn it on in your hosting control panel.": "Ini memerlukan sambungan PHP \"pdo_mysql\". Hidupkannya di panel kawalan hosting anda.", "This Crater is too old. Update it to version 6 first, then try again.": "Crater ini terlalu lama. Kemas kini ke versi 6 dahulu, kemudian cuba lagi.", "This is not a Crater database.": "Ini bukan pangkalan data Crater.", "There is nothing to bring over: this Crater has no customers and no invoices.": "Tiada apa-apa untuk dibawa: Crater ini tiada pelanggan dan tiada invois."});
+Object.assign(TR.zh,{"Payments": "收款", "Import from Crater…": "从 Crater 导入…", "Import from Crater": "从 Crater 导入", "Using Crater now? Bring all your invoices over": "现在用 Crater？把旧发票全部搬过来", "Check": "检查", "Customers, items, invoices, payments and estimates are copied here. Crater is only read, nothing in it changes.": "客户、产品、发票、收款和报价单都会复制过来。只读取 Crater，不会改动里面任何东西。", "Open Crater's folder in your hosting file manager.": "在主机的文件管理器打开 Crater 的文件夹。", "Open the file named": "打开这个文件：", "and copy everything in it.": "，复制里面的全部内容。", "Paste it here:": "贴在这里：", "Only the lines that start with DB_ are used, once, to read Crater. They are not saved.": "只会用到 DB_ 开头的几行，用来读取 Crater，用完不保存。", "Found in Crater": "在 Crater 找到的资料", "Import all": "全部导入", "Importing…": "正在导入…", "It goes into the company that is open now, which is still empty.": "会放进现在打开的公司（里面还没有资料）。", "It is added as a new company. What you have here now does not change.": "会加成一家新公司，你现在这里的资料不会变。", "Total invoiced": "发票总额", "Still to be paid": "还没收的", "These numbers were used twice in Crater, so an ending was added:": "这些号码在 Crater 里重复了，所以后面加了编号：", "Compare these with Crater, the amounts do not add up there:": "这几张请和 Crater 对一下，那边的金额本身加起来不对：", "Payments without an invoice are written in the notes of the customer.": "没有对应发票的收款，已写进该客户的备注。", "Expenses are not copied. Eazy Invoice does not have them.": "支出记录没有搬过来，Eazy Invoice 没有这个功能。", "Recurring invoice schedules are not copied, the invoices they made are. Set up the schedules again under Recurring.": "定期发票的设定没有搬过来，但已经开出的发票都在。请到「定期发票」重新设置。", "Add your logo and payment details in Settings.": "请到设置里加上 Logo 和收款资料。", "Import finished": "导入完成", "Import finished, please compare": "导入完成，请核对", "Open Eazy Invoice": "打开 Eazy Invoice", "All totals are the same as in Crater.": "所有总额都和 Crater 一样。", "Some totals differ from Crater.": "有些总额和 Crater 不一样。", "DB_DATABASE and DB_USERNAME were not found. Copy the whole .env file of Crater.": "找不到 DB_DATABASE 和 DB_USERNAME，请复制 Crater 的整个 .env 文件。", "Only Crater with a MySQL or MariaDB database can be imported.": "只支持使用 MySQL 或 MariaDB 数据库的 Crater。", "This needs the PHP extension \"pdo_mysql\". Turn it on in your hosting control panel.": "需要 PHP 扩展 “pdo_mysql”，请在主机控制面板打开它。", "This Crater is too old. Update it to version 6 first, then try again.": "这个 Crater 版本太旧，请先更新到第 6 版再试。", "This is not a Crater database.": "这不是 Crater 的数据库。", "There is nothing to bring over: this Crater has no customers and no invoices.": "没有东西可以搬：这个 Crater 里没有客户，也没有发票。"});
 TRX.ms.push([/^Cannot open Crater's database\. (.+)$/,"Tidak dapat membuka pangkalan data Crater. $1"]);
 TRX.zh.push([/^Cannot open Crater's database\. (.+)$/,"打不开 Crater 的数据库。$1"]);
 Object.assign(TR.ms,{"Username": "Nama pengguna", "Change username": "Tukar nama pengguna", "Save username": "Simpan nama pengguna", "Username saved": "Nama pengguna disimpan", "Your username is": "Nama pengguna anda ialah", "Log in to continue.": "Log masuk untuk meneruskan.", "New: you now log in with a username too. It is": "Baharu: anda kini log masuk dengan nama pengguna juga. Ia ialah", "until you change it in Settings. Your password is the same.": "sehingga anda menukarnya di Tetapan. Kata laluan anda sama.", "Forgot your username or password?": "Lupa nama pengguna atau kata laluan?", "Wrong username or password. Please try again.": "Nama pengguna atau kata laluan salah. Cuba lagi.", "The username can only have letters, numbers and . _ @ + - (no spaces).": "Nama pengguna hanya boleh ada huruf, nombor dan . _ @ + - (tanpa ruang).", "Your login for this website. Use a password that is hard to guess, because this page is on the internet.": "Log masuk anda untuk laman ini. Guna kata laluan yang sukar diteka kerana halaman ini berada di internet."});
@@ -7055,6 +7580,10 @@ Object.assign(TR.zh,{"Cannot reach the server. Check your internet connection an
 TRX.zh.push([/^Stored in (.+)\. A backup is also saved on the server every day you use it \(last 14 days\)\. Backup files work in the Windows app too\.$/,"资料存放在 $1。使用当天会自动在服务器上多存一份备份（保留最近 14 天）。备份文件在 Windows 版也能用。"]);
 Object.assign(TR.ms,{"Backups need the PHP extension \"pdo_sqlite\". Turn it on in your hosting control panel.": "Sandaran memerlukan sambungan PHP \"pdo_sqlite\". Hidupkannya dalam panel hosting anda.", "Could not keep a copy of this company, so nothing was deleted.": "Salinan syarikat ini tidak dapat disimpan, jadi tiada apa yang dipadam.", "Could not replace the app files. Update cancelled; nothing was changed.": "Fail aplikasi tidak dapat diganti. Kemas kini dibatalkan; tiada apa yang berubah.", "Could not unpack the update. The hosting space may be full. Nothing was changed.": "Kemas kini tidak dapat dibuka. Ruang hosting mungkin penuh. Tiada apa yang berubah.", "Could not write the backup. The hosting space may be full.": "Sandaran tidak dapat disimpan. Ruang hosting mungkin penuh.", "Could not write the data file. The hosting space may be full.": "Fail data tidak dapat disimpan. Ruang hosting mungkin penuh.", "That number is too long.": "Nombor itu terlalu panjang.", "The \"data\" folder is not writable. Check its permissions in your hosting file manager.": "Folder \"data\" tidak boleh ditulis. Semak kebenarannya dalam pengurus fail hosting anda.", "The database is busy. Please try again.": "Pangkalan data sedang sibuk. Sila cuba lagi.", "The upload did not arrive completely. Your hosting may limit the file size (upload limit / post_max_size).": "Muat naik tidak lengkap. Hosting anda mungkin mengehadkan saiz fail (had muat naik / post_max_size).", "This hosting does not let Eazy Invoice replace its own files. Download the new version from GitHub and upload it over the old one. Your data stays.": "Hosting ini tidak membenarkan Eazy Invoice mengganti failnya sendiri. Muat turun versi baharu dari GitHub dan muat naik menggantikan yang lama. Data anda kekal.", "Cannot connect to the database. Please try again in a moment.": "Tidak dapat menyambung ke pangkalan data. Sila cuba lagi sebentar.", "Something went wrong on the server. The details are in the error log of your hosting.": "Ada masalah pada pelayan. Butirannya ada dalam log ralat hosting anda.", "Request too large.": "Permintaan terlalu besar.", "Already set up.": "Sudah disediakan."});
 Object.assign(TR.zh,{"Backups need the PHP extension \"pdo_sqlite\". Turn it on in your hosting control panel.": "备份需要 PHP 扩展“pdo_sqlite”，请在主机后台打开它。", "Could not keep a copy of this company, so nothing was deleted.": "没办法先保留这家公司的副本，所以没有删除任何资料。", "Could not replace the app files. Update cancelled; nothing was changed.": "无法替换程序文件。更新已取消，没有任何改变。", "Could not unpack the update. The hosting space may be full. Nothing was changed.": "无法解压更新，主机空间可能满了。没有任何改变。", "Could not write the backup. The hosting space may be full.": "无法写入备份，主机空间可能满了。", "Could not write the data file. The hosting space may be full.": "无法写入资料文件，主机空间可能满了。", "That number is too long.": "这个号码太长了。", "The \"data\" folder is not writable. Check its permissions in your hosting file manager.": "“data”文件夹不能写入，请在主机的文件管理器检查权限。", "The database is busy. Please try again.": "数据库正忙，请再试一次。", "The upload did not arrive completely. Your hosting may limit the file size (upload limit / post_max_size).": "文件没有完整上传，主机可能限制了文件大小（上传限制 / post_max_size）。", "This hosting does not let Eazy Invoice replace its own files. Download the new version from GitHub and upload it over the old one. Your data stays.": "这个主机不让 Eazy Invoice 替换自己的文件。请从 GitHub 下载新版本，上传覆盖旧的，资料不会受影响。", "Cannot connect to the database. Please try again in a moment.": "连不上数据库，请稍后再试。", "Something went wrong on the server. The details are in the error log of your hosting.": "服务器出了点问题，详细原因在主机的错误日志里。", "Request too large.": "内容太大了。", "Already set up.": "已经设置过了。"});
+Object.assign(TR.ms,{"Recurring": "Berulang", "Recurring invoices": "Invois berulang", "Recurring invoice": "Invois berulang", "New recurring invoice": "Invois berulang baharu", "Edit recurring invoice": "Edit invois berulang", "Every week": "Setiap minggu", "Every 2 weeks": "Setiap 2 minggu", "Every month": "Setiap bulan", "Every 2 months": "Setiap 2 bulan", "Every 3 months": "Setiap 3 bulan", "Every 6 months": "Setiap 6 bulan", "Every year": "Setiap tahun", "Before the due date": "Sebelum tarikh akhir", "On the due date": "Pada tarikh akhir", "Overdue reminder": "Peringatan lewat bayar", "Automatic tasks are paused here": "Tugas automatik dijeda di sini", "This data came from another computer or website. Turn it on here only if the other one no longer runs, otherwise customers get everything twice.": "Data ini datang dari komputer atau laman web lain. Hidupkan di sini hanya jika yang satu lagi tidak digunakan, jika tidak pelanggan akan menerima semuanya dua kali.", "Run here": "Jalankan di sini", "Automatic tasks now run here": "Tugas automatik kini berjalan di sini", "Nothing repeats yet": "Belum ada yang berulang", "For rent, monthly fees and maintenance: set it up once, and the invoice is made on its date. It can be sent by e-mail too.": "Untuk sewa, yuran bulanan dan penyelenggaraan: tetapkan sekali, dan invois dibuat pada tarikhnya. Ia juga boleh dihantar melalui e-mel.", "Repeats": "Ulangan", "Next invoice": "Invois seterusnya", "Ended": "Tamat", "Sent automatically": "Dihantar automatik", "Saved as draft": "Disimpan sebagai draf", "Paused": "Dijeda", "Pause": "Jeda", "Resume": "Sambung", "Resumed": "Disambung semula", "Delete this recurring invoice?": "Padam invois berulang ini?", "No new invoices are made. The ones already made stay.": "Tiada invois baharu akan dibuat. Yang sudah dibuat kekal.", "Recurring invoice deleted": "Invois berulang dipadam", "Recurring invoice saved": "Invois berulang disimpan", "Recurring invoice not found.": "Invois berulang tidak dijumpai.", "Choose how often the invoice repeats.": "Pilih kekerapan invois berulang.", "Choose the date of the next invoice.": "Pilih tarikh invois seterusnya.", "The next invoice date cannot be in the past.": "Tarikh invois seterusnya tidak boleh pada masa lalu.", "The last date must be after the next invoice date.": "Tarikh akhir mesti selepas tarikh invois seterusnya.", "This customer has a recurring invoice. Delete that first.": "Pelanggan ini mempunyai invois berulang. Padam yang itu dahulu.", "Next invoice date": "Tarikh invois seterusnya", "Stop after (optional)": "Berhenti selepas (pilihan)", "Send by e-mail automatically": "Hantar melalui e-mel secara automatik", "Off: the new invoice waits as a draft, so you can check it first.": "Mati: invois baharu disimpan sebagai draf supaya anda boleh semak dahulu.", "Write {month} or {year}, and each invoice gets its own": "Tulis {month} atau {year}, dan setiap invois akan mengisi sendiri", "Connect your e-mail in Settings first, or turn off automatic sending.": "Sambungkan e-mel anda di Tetapan dahulu, atau matikan penghantaran automatik.", "Automatic reminders": "Peringatan automatik", "Customers who have not paid get a friendly e-mail with the invoice attached. You do not have to do anything.": "Pelanggan yang belum membayar menerima e-mel mesra dengan invois dilampirkan. Anda tidak perlu buat apa-apa.", "Send reminders automatically": "Hantar peringatan secara automatik", "Counts from the day you turn it on. Nothing is sent about older due dates, and reminders stop when you record the payment.": "Dikira dari hari anda menghidupkannya. Tiada apa dihantar untuk tarikh peringatan yang sudah lepas, dan peringatan berhenti apabila anda merekod bayaran.", "No reminder": "Tiada peringatan", "When it is overdue": "Apabila lewat bayar", "Overdue reminders per invoice": "Peringatan lewat bayar setiap invois", "Send from": "Hantar mulai", "Online page for each invoice": "Halaman dalam talian untuk setiap invois", "Messages to customers get a link. They can view the invoice on their phone, download the PDF and copy your payment details. Only people with the link can open it.": "Mesej kepada pelanggan disertakan pautan. Mereka boleh melihat invois di telefon, memuat turun PDF dan menyalin butiran bayaran anda. Hanya orang yang ada pautan boleh membukanya.", "Next 14 days": "14 hari akan datang", "No reminders planned.": "Tiada peringatan dirancang.", "Last automatic e-mails": "E-mel automatik terkini", "Failed": "Gagal", "Waiting": "Menunggu", "Not sent": "Tidak dihantar", "Runs on time": "Berjalan tepat pada masanya", "Run on time, also when nobody opens the site": "Berjalan tepat pada masanya, walaupun tiada sesiapa membuka laman", "Without this, reminders and recurring invoices wait until you open Eazy Invoice.": "Tanpa ini, peringatan dan invois berulang menunggu sehingga anda membuka Eazy Invoice.", "One command for the terminal of your server": "Satu arahan untuk terminal pelayan anda", "Or add a cron job in your hosting panel that opens this address every 15 minutes. Keep it private.": "Atau tambah cron job dalam panel hosting anda yang membuka alamat ini setiap 15 minit. Jangan kongsikan alamat ini.", "Reminders and recurring invoices run while Eazy Invoice is open on this computer.": "Peringatan dan invois berulang berjalan semasa Eazy Invoice dibuka di komputer ini.", "Copied": "Disalin", "Copy": "Salin", "Could not copy. Select the text and copy it yourself.": "Tidak dapat menyalin. Pilih teks dan salin sendiri.", "Connect your e-mail first, then turn on reminders.": "Sambungkan e-mel anda dahulu, kemudian hidupkan peringatan.", "Repeat this invoice…": "Ulang invois ini…", "Copy link for the customer": "Salin pautan untuk pelanggan", "Replace the link…": "Ganti pautan…", "Made by": "Dibuat oleh", "Follow-up": "Susulan", "Opened by the customer": "Dibuka oleh pelanggan", "This customer has no e-mail address, so no reminders are sent.": "Pelanggan ini tiada alamat e-mel, jadi tiada peringatan dihantar.", "Link copied": "Pautan disalin", "Replace the link?": "Ganti pautan?", "The old link stops working at once. Use this when it went to the wrong person.": "Pautan lama terus tidak berfungsi. Gunakan jika ia terhantar kepada orang yang salah.", "Replace": "Ganti", "The old link no longer works": "Pautan lama tidak lagi berfungsi", "Reminders on for this invoice": "Peringatan dihidupkan untuk invois ini", "Reminders off for this invoice": "Peringatan dimatikan untuk invois ini", "Send a link": "Hantar pautan", "Paste it in any chat. The customer sees the invoice on the phone and can download the PDF.": "Tampal dalam mana-mana sembang. Pelanggan melihat invois di telefon dan boleh memuat turun PDF.", "Share": "Kongsi", "or send an e-mail": "atau hantar e-mel", "Could not share. Copy the link instead.": "Tidak dapat berkongsi. Salin pautan sebagai ganti.", "1 automatic e-mail was not sent": "1 e-mel automatik tidak dihantar", "Check e-mail settings": "Semak tetapan e-mel", "Sending was interrupted. Ask the customer whether it arrived.": "Penghantaran terganggu. Tanya pelanggan sama ada ia sampai."});
+Object.assign(TR.zh,{"Recurring": "定期发票", "Recurring invoices": "定期发票", "Recurring invoice": "定期发票", "New recurring invoice": "新建定期发票", "Edit recurring invoice": "编辑定期发票", "Every week": "每周", "Every 2 weeks": "每两周", "Every month": "每月", "Every 2 months": "每两个月", "Every 3 months": "每三个月", "Every 6 months": "每半年", "Every year": "每年", "Before the due date": "到期前", "On the due date": "到期当天", "Overdue reminder": "逾期提醒", "Automatic tasks are paused here": "这里的自动任务已暂停", "This data came from another computer or website. Turn it on here only if the other one no longer runs, otherwise customers get everything twice.": "这份资料来自另一台电脑或网站。确定那边不再使用了才在这里开启，不然客户会收到两份。", "Run here": "改在这里运行", "Automatic tasks now run here": "自动任务已改在这里运行", "Nothing repeats yet": "还没有定期发票", "For rent, monthly fees and maintenance: set it up once, and the invoice is made on its date. It can be sent by e-mail too.": "适合租金、月费和保养费：设置一次，到日子就自动开票，也可以自动用电邮发给客户。", "Repeats": "重复", "Next invoice": "下一张发票", "Ended": "已结束", "Sent automatically": "自动发送", "Saved as draft": "存为草稿", "Paused": "已暂停", "Pause": "暂停", "Resume": "继续", "Resumed": "已继续", "Delete this recurring invoice?": "删除这个定期发票？", "No new invoices are made. The ones already made stay.": "之后不会再自动开票，已经开出的发票会保留。", "Recurring invoice deleted": "定期发票已删除", "Recurring invoice saved": "定期发票已保存", "Recurring invoice not found.": "找不到这个定期发票。", "Choose how often the invoice repeats.": "请选择多久开一次发票。", "Choose the date of the next invoice.": "请选择下一张发票的日期。", "The next invoice date cannot be in the past.": "下一张发票的日期不能早于今天。", "The last date must be after the next invoice date.": "停止日期必须晚于下一张发票的日期。", "This customer has a recurring invoice. Delete that first.": "这位客户有定期发票，请先删除定期发票。", "Next invoice date": "下一张发票日期", "Stop after (optional)": "到哪天停止（选填）", "Send by e-mail automatically": "自动用电邮发送", "Off: the new invoice waits as a draft, so you can check it first.": "关闭时，新发票先存为草稿，让您检查后再发。", "Write {month} or {year}, and each invoice gets its own": "写 {month} 或 {year}，每张发票会自动填上当月或当年", "Connect your e-mail in Settings first, or turn off automatic sending.": "请先到设置里连接邮箱，或关闭自动发送。", "Automatic reminders": "自动催款", "Customers who have not paid get a friendly e-mail with the invoice attached. You do not have to do anything.": "客户还没付款，系统会自动发一封礼貌的提醒电邮，并附上发票，您什么都不用做。", "Send reminders automatically": "自动发送提醒", "Counts from the day you turn it on. Nothing is sent about older due dates, and reminders stop when you record the payment.": "从开启当天算起，已经过去的提醒日期不会补发；登记收款后就自动停止提醒。", "No reminder": "不提醒", "When it is overdue": "逾期后", "Overdue reminders per invoice": "每张发票的逾期提醒次数", "Send from": "几点开始发送", "Online page for each invoice": "每张发票都有在线页面", "Messages to customers get a link. They can view the invoice on their phone, download the PDF and copy your payment details. Only people with the link can open it.": "发给客户的信息会附上链接，客户用手机就能看发票、下载 PDF、复制您的收款资料。只有拿到链接的人才能打开。", "Next 14 days": "未来 14 天", "No reminders planned.": "暂时没有要发的提醒。", "Last automatic e-mails": "最近自动发出的电邮", "Failed": "失败", "Waiting": "等待发送", "Not sent": "未发出", "Runs on time": "会准时运行", "Run on time, also when nobody opens the site": "没人打开网站时也能准时运行", "Without this, reminders and recurring invoices wait until you open Eazy Invoice.": "不设置的话，催款和定期发票要等您打开 Eazy Invoice 才会运行。", "One command for the terminal of your server": "在服务器终端运行这一条命令", "Or add a cron job in your hosting panel that opens this address every 15 minutes. Keep it private.": "或者在主机面板添加计划任务，每 15 分钟访问一次这个网址。请不要公开这个网址。", "Reminders and recurring invoices run while Eazy Invoice is open on this computer.": "Eazy Invoice 在这台电脑上打开时，催款和定期发票才会运行。", "Copied": "已复制", "Copy": "复制", "Could not copy. Select the text and copy it yourself.": "无法自动复制，请选中文字后手动复制。", "Connect your e-mail first, then turn on reminders.": "请先连接邮箱，再开启自动催款。", "Repeat this invoice…": "设为定期发票…", "Copy link for the customer": "复制客户链接", "Replace the link…": "更换链接…", "Made by": "来自", "Follow-up": "跟进", "Opened by the customer": "客户已查看", "This customer has no e-mail address, so no reminders are sent.": "这位客户没有邮箱，所以不会发提醒。", "Link copied": "链接已复制", "Replace the link?": "更换链接？", "The old link stops working at once. Use this when it went to the wrong person.": "旧链接会马上失效。发错人时可以这样做。", "Replace": "更换", "The old link no longer works": "旧链接已失效", "Reminders on for this invoice": "这张发票会自动提醒", "Reminders off for this invoice": "这张发票不再自动提醒", "Send a link": "发送链接", "Paste it in any chat. The customer sees the invoice on the phone and can download the PDF.": "粘贴到任何聊天软件，客户用手机就能看发票，也可以下载 PDF。", "Share": "分享", "or send an e-mail": "或发送电邮", "Could not share. Copy the link instead.": "无法分享，请改用复制链接。", "1 automatic e-mail was not sent": "有 1 封自动电邮没有发出", "Check e-mail settings": "检查邮箱设置", "Sending was interrupted. Ask the customer whether it arrived.": "发送过程中断了，请问一下客户有没有收到。"});
+TRX.ms.push([/^(.+) is attached automatically\.$/,"$1 dilampirkan secara automatik."],[/^(\d+) days? before$/,"$1 hari sebelumnya"],[/^Every (\d+) days$/,"Setiap $1 hari"],[/^At most (\d+)$/,"Paling banyak $1"],[/^and (\d+) more$/,"dan $1 lagi"],[/^(\d+) more without a customer e-mail address: no reminder is sent\.$/,"$1 lagi tiada alamat e-mel pelanggan: tiada peringatan dihantar."],[/^Last run: (.+)$/,"Kali terakhir berjalan: $1"],[/^(\d+) automatic e-mails were not sent$/,"$1 e-mel automatik tidak dihantar"]);
+TRX.zh.push([/^(.+) is attached automatically\.$/,"会自动附上 $1。"],[/^(\d+) days? before$/,"提前 $1 天"],[/^Every (\d+) days$/,"每 $1 天"],[/^At most (\d+)$/,"最多 $1 次"],[/^and (\d+) more$/,"还有 $1 条"],[/^(\d+) more without a customer e-mail address: no reminder is sent\.$/,"另有 $1 张发票的客户没有邮箱，不会发提醒。"],[/^Last run: (.+)$/,"上次运行：$1"],[/^(\d+) automatic e-mails were not sent$/,"有 $1 封自动电邮没有发出"]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],

@@ -6,6 +6,30 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.7.0
+
+- **Automatic reminders.** Customers who have not paid get a friendly e-mail with the invoice attached: before the due date, on the day, and when it is overdue. You choose the days. They are off until you turn them on in Settings, nothing is sent about reminder dates that have already passed, and they stop when you record the payment. You can switch them off for a single invoice.
+- **Recurring invoices.** For rent, monthly fees and maintenance: set it up once and the invoice is made on its date, as a draft or sent by e-mail right away. "Repeat this invoice" in the menu of an invoice fills everything in. Write {month} and every invoice names its own month.
+- **Online invoice page (web version).** Send a link in any chat: the customer sees the invoice on the phone, downloads the PDF and copies your payment details. You can see when it was opened. The link can be replaced, or switched off in Settings.
+- On your own server, Settings shows one command that keeps reminders and recurring invoices on time, even when nobody opens the site. In the Windows app they run while the app is open.
+- If an automatic e-mail cannot be sent, the dashboard tells you.
+
+### 中文
+
+- **自动催款。** 客户还没付款，系统会自动发一封礼貌的提醒电邮，并附上发票：到期前、到期当天、逾期后，天数由您决定。默认是关闭的，到设置里开启才会发；已经过去的提醒日期不会补发，登记收款后就自动停止。也可以只关掉某一张发票的提醒。
+- **定期发票。** 适合租金、月费和保养费：设置一次，到日子就自动开票，可以先存草稿，也可以直接用电邮发出。在发票菜单里点「设为定期发票」就会自动填好内容。写上 {month}，每张发票会自动填当月。
+- **在线发票页面（网页版）。** 把链接发到任何聊天软件，客户用手机就能看发票、下载 PDF、复制您的收款资料，您也看得到客户几时打开过。链接可以更换，也可以在设置里关闭。
+- 用自己的服务器时，设置里有一条命令，运行一次之后，没人打开网站也会准时催款和开票。Windows 版要在程序打开时才会运行。
+- 自动电邮发不出去时，首页会提醒您。
+
+### Bahasa Melayu
+
+- **Peringatan automatik.** Pelanggan yang belum membayar menerima e-mel mesra dengan invois dilampirkan: sebelum tarikh akhir, pada harinya, dan apabila lewat. Anda pilih bilangan hari. Ia dimatikan sehingga anda menghidupkannya di Tetapan, tarikh peringatan yang sudah lepas tidak dihantar, dan ia berhenti apabila anda merekod bayaran. Anda boleh mematikannya untuk satu invois sahaja.
+- **Invois berulang.** Untuk sewa, yuran bulanan dan penyelenggaraan: tetapkan sekali dan invois dibuat pada tarikhnya, sebagai draf atau terus dihantar melalui e-mel. "Ulang invois ini" dalam menu invois mengisi semuanya. Tulis {month} dan setiap invois menyebut bulannya sendiri.
+- **Halaman invois dalam talian (versi web).** Hantar pautan dalam mana-mana sembang: pelanggan melihat invois di telefon, memuat turun PDF dan menyalin butiran bayaran anda. Anda boleh lihat bila ia dibuka. Pautan boleh diganti, atau dimatikan di Tetapan.
+- Pada pelayan sendiri, Tetapan menunjukkan satu arahan supaya peringatan dan invois berulang berjalan tepat pada masanya walaupun tiada sesiapa membuka laman. Dalam aplikasi Windows, ia berjalan semasa aplikasi dibuka.
+- Jika e-mel automatik tidak dapat dihantar, papan pemuka akan memberitahu anda.
+
 ## 2.6.0
 
 - Connecting your e-mail is now a few clicks: choose Zoho Mail, Gmail, Microsoft 365, Yahoo, iCloud, Hostinger, Titan or your own hosting, paste the password, and press Connect. The right mail server is found for you, a test e-mail is sent, and nothing is saved unless it works.

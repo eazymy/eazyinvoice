@@ -124,7 +124,7 @@ final class Store
 
     // ---------------------------------------------------------------- tables
 
-    private const LONG = ['value', 'customer_snapshot'];
+    private const LONG = ['value', 'customer_snapshot', 'data'];
     private const TEXT = ['address', 'notes', 'details', 'description', 'terms', 'payment_info', 'note'];
 
     private function mysqlColumn(string $name, array $def): string

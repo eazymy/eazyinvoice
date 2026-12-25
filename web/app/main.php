@@ -7,7 +7,7 @@ if (!is_file(__DIR__ . '/data.php')) {
     exit('This is the source code. Download <b>eazy-invoice-web.zip</b> from <a href="https://github.com/eazymy/eazyinvoice/releases/latest">the latest release</a> and upload that instead.');
 }
 define('EZ', require __DIR__ . '/data.php');
-foreach (['db', 'companies', 'api', 'docs', 'pdf', 'mail', 'update', 'setup', 'crater'] as $f) {
+foreach (['db', 'companies', 'api', 'docs', 'pdf', 'mail', 'update', 'setup', 'crater', 'jobs', 'online'] as $f) {
     require __DIR__ . "/$f.php";
 }
 
@@ -199,6 +199,7 @@ function public_api(string $path, string $method): bool
             $s = settings();
             try {
                 auto_backup();
+                remember_site();
             } catch (Throwable $e) {
                 error_log("Eazy Invoice daily backup: $e");
             }
@@ -246,12 +247,16 @@ function api_settings_put(): array
 {
     global $cfg;
     $b = body();
+    $s = settings();
     $v = array_intersect_key($b, array_flip(EZ['public_keys']));
     if (!empty($b['smtp_pass'])) {  // empty = keep the saved one
         $v['smtp_pass'] = $b['smtp_pass'];
     }
     if (!empty($b['clear_smtp_pass'])) {
         $v['smtp_pass'] = '';
+    }
+    if (($v['remind_on'] ?? '') === '1' && $s['remind_on'] !== '1') {  // from now on: nothing is sent for days that have passed
+        $v += ['remind_since' => today(), 'auto_home' => home_id()];
     }
     put_settings($v);
     if (in_array($v['lang'] ?? null, ['en', 'ms', 'zh'], true) && $v['lang'] !== $cfg['lang']) {
@@ -330,6 +335,11 @@ function routes(): array
             mark_sent('quotes', $q);
             return load_quote($q);
         }),
+        'GET /api/recurring' => 'api_recurring_list', 'POST /api/recurring' => fn() => save_recurring(),
+        'GET /api/recurring/(\d+)' => $id('load_recurring'), 'PUT /api/recurring/(\d+)' => $id('save_recurring'),
+        'DELETE /api/recurring/(\d+)' => $id('api_recurring_delete'), 'POST /api/recurring/(\d+)/active' => $id('api_recurring_active'),
+        'POST /api/invoices/(\d+)/reminders' => $id('api_invoice_reminders'), 'POST /api/invoices/(\d+)/link' => $id('api_invoice_link'),
+        'GET /api/automation' => 'api_automation', 'POST /api/automation/here' => 'api_automation_here', 'POST /api/jobs/run' => 'api_jobs_run',
         'GET /api/settings' => 'api_settings_get', 'PUT /api/settings' => 'api_settings_put', 'POST /api/onboard' => 'api_onboard',
         'POST /api/password' => 'api_password', 'POST /api/username' => 'api_username', 'GET /api/next-number' => 'api_next_number', 'GET /api/feedback' => 'api_feedback',
         'GET /api/backup' => 'api_backup', 'POST /api/restore' => 'api_restore', 'POST /api/email/test' => 'api_email_test', 'POST /api/email/connect' => 'api_email_connect',
@@ -394,6 +404,14 @@ function dispatch(string $path, string $method): void
             return;
         }
         date_default_timezone_set($cfg['timezone']);
+        if (is_string($_GET['cron'] ?? null)) {
+            cron_request($_GET['cron']);
+            return;
+        }
+        if (is_string($_GET['i'] ?? null)) {
+            online_request($_GET['i']);
+            return;
+        }
         if (!is_string($path)) {
             send_headers('text/html; charset=utf-8');
             readfile(__DIR__ . '/app.html');
