@@ -36,7 +36,7 @@ import webbrowser
 from email.message import EmailMessage
 
 APP_NAME = "Eazy Invoice"
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.5.2"
 APP_ID = "eazy-invoice-1"
 DEFAULT_PORT = 8765
 
@@ -3654,7 +3654,7 @@ def main():
 # --------------------------------------------------------------------------- front-end (single page app)
 
 APP_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Eazy Invoice</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='31' fill='%23025a5d'/%3E%3Cpath fill='%23fff' d='M24 26H73.6V34.3H81.8L63 62.9H82V72.1H46.4L70 34.3H26.6V44.5H47.5V52.5H26.6V62.9H48.4L43.1 72.1H24A6 6 0 0 1 18 66.1V32A6 6 0 0 1 24 26Z'/%3E%3Cpath fill='%236fecb0' d='M73.6 26L81.8 34.3H73.6Z'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -3678,6 +3678,7 @@ body{font-family:Inter,"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
 button,input,select,textarea{font:inherit;color:inherit}
 a{color:inherit;text-decoration:none}
 h1,h2,h3{margin:0;letter-spacing:-.02em}
+body{padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px)}
 ::selection{background:var(--accent-soft)}
 
 /* layout */
@@ -4084,15 +4085,20 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
 .tbl .cut{display:block;max-width:clamp(150px,15vw,280px);overflow:hidden;text-overflow:ellipsis}
 @media (min-width:861px) and (max-width:1400px){.tbl th,.tbl td{padding-left:13px;padding-right:13px}}
 .ml,.m-only,.tabbar,.scrim{display:none}
+.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 16px;border-top:1px solid var(--line);font-size:13px}
+.pager>div{display:flex;align-items:center;gap:8px}.pager .in{width:auto;height:32px;padding:0 8px;font-size:13px}
 /* phones and narrow windows: tab bar at the bottom, the side bar becomes a drawer, tables become cards */
 @media (max-width:860px){
-  .app{--tab:62px;grid-template-columns:minmax(0,1fr)}.app.focus{--tab:0px}
+  .app{--safe:env(safe-area-inset-bottom,0px);--tab:calc(62px + var(--safe));grid-template-columns:minmax(0,1fr)}.app.focus{--tab:0px}
+  html{touch-action:pan-x pan-y}  /* no pinch zoom: it pushed the bottom bar off the screen (an iPhone ignores the viewport setting) */
+  .main{overflow-x:clip}.view,.m-body,.set-grid{overflow-wrap:anywhere}
+  .pager{flex-direction:column;padding:14px 12px}.pager>div{width:100%}.pager .btn{flex:1 1 0;height:42px;padding:0 6px}.pager .in{height:42px;flex:0 1 auto;min-width:0}
   .ml{display:inline}.m-only{display:inline-flex}
-  .side{position:fixed;top:0;bottom:0;left:0;width:284px;max-width:86vw;height:auto;z-index:90;overflow-y:auto;overscroll-behavior:contain;transform:translateX(-102%);visibility:hidden;transition:transform .2s ease-out,visibility .2s}
+  .side{padding-bottom:calc(20px + env(safe-area-inset-bottom,0px));position:fixed;top:0;bottom:0;left:0;width:284px;max-width:86vw;height:auto;z-index:90;overflow-y:auto;overscroll-behavior:contain;transform:translateX(-102%);visibility:hidden;transition:transform .2s ease-out,visibility .2s}
   .app.drawer .side{transform:none;visibility:visible;box-shadow:var(--shadow-lg)}
   .app.drawer .scrim{display:block;position:fixed;inset:0;background:rgba(15,23,42,.38);z-index:80;animation:fade .15s}
   .nav a{padding:12px}.side .btn.sm{height:40px}.side .ver-link{padding:11px 7px}
-  .tabbar{display:flex;position:fixed;left:0;right:0;bottom:0;height:62px;background:#fff;border-top:1px solid var(--line);z-index:40}
+  .tabbar{display:flex;position:fixed;left:0;right:0;bottom:0;height:var(--tab);padding-bottom:var(--safe);background:#fff;border-top:1px solid var(--line);z-index:40}
   .app.focus .tabbar{display:none}
   .tabbar>*{display:flex;flex:1 1 auto;flex-direction:column;align-items:center;justify-content:center;gap:4px;border:0;background:none;padding:0 2px;min-width:0;color:var(--muted);font:inherit;font-size:11px;font-weight:600;cursor:pointer;position:relative}
   .tabbar span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -4133,7 +4139,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
   .t-doc tr,.t-cust tr{grid-template-columns:minmax(0,1fr) auto}
   .t-doc tr{grid-template-areas:"name amt" "no st" "due bal"}
   .t-doc .c-no{grid-area:no;font-weight:500;font-size:12.5px;color:var(--ink-2)}.t-doc .c-name{grid-area:name;font-weight:600}.t-doc .c-date{display:none}
-  .t-doc .c-due{grid-area:due;font-size:12.5px}.t-doc .c-amt{grid-area:amt}.t-doc .c-st{grid-area:st;text-align:right}
+  .t-doc .c-due{grid-area:due;font-size:12.5px}.t-doc .c-due.none{display:none}.t-doc .c-amt{grid-area:amt}.t-doc .c-st{grid-area:st;text-align:right}
   .t-doc .c-bal{grid-area:bal;font-size:12.5px;color:var(--amber);font-weight:600}.t-doc .c-bal.same{display:none}
   .t-cust tr{grid-template-areas:"name out" "con con" "act act"}
   .t-cust .c-name{grid-area:name}.t-cust .c-con{grid-area:con;padding-left:48px}.t-cust .c-con>div{overflow:hidden;text-overflow:ellipsis}
@@ -4150,7 +4156,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
   .ed-items .ml{display:block;font-size:12px;font-weight:600;color:var(--muted);margin-bottom:4px}
   .ed-items .in,.ed-items textarea.in{height:44px;font-size:16px}
   .totals .ln .ctl .in{height:42px}.totals .ln{flex-wrap:wrap}.totals .ln>:last-child{margin-left:auto}
-  .sticky-bar{bottom:var(--tab);margin:20px -16px calc(-24px);padding:10px 12px;gap:8px}
+  .sticky-bar{bottom:var(--tab);margin:20px -16px calc(-24px);padding:10px 12px calc(10px + var(--safe));gap:8px}
   .sticky-bar .btn{flex:1 1 0;white-space:normal;line-height:1.2;padding:0 8px;height:46px}.sticky-bar .btn.primary{flex-grow:1.5}
   .sticky-bar .cancel{flex:0 0 44px;padding:0}.sticky-bar .cancel span{display:none}
   /* windows */
@@ -4160,6 +4166,7 @@ textarea.in{height:auto;min-height:84px;padding:10px 12px;resize:vertical;line-h
   .toasts{bottom:calc(76px + env(safe-area-inset-bottom));width:max-content;max-width:calc(100vw - 24px)}
   .ob-card{grid-template-columns:minmax(0,1fr)}.ob-side{display:none}.ob-main{padding:26px 18px}.ob-main .c2{gap:14px}.ob-nav{flex-wrap:wrap;gap:10px}.ob-nav .btn{flex:1 1 auto}
 }
+@media (max-width:375px){.pager .btn span{display:none}.pager .in{flex:2 1 auto}}
 @media (max-width:350px){.stat{padding:12px}.stat .v{font-size:16px}.c4{grid-template-columns:minmax(0,1fr)}.ed-items tr.item{grid-template-columns:92px minmax(0,1fr);grid-template-areas:"n del" "d d" "q p" "a a"}.ed-items .amt b{line-height:1.4}.ed-items .amt .ml{display:none}}
 </style></head>
 <body><div id="root"><div class="loading"><span class="spin"></span></div></div><div class="toasts" id="toasts"></div>
@@ -4490,8 +4497,8 @@ async function route(){
     else if(p[0]==='quotes'&&p[1]&&p[2]==='edit') await pgEditor(+p[1],null,'quote');
     else if(p[0]==='quotes'&&p[1]) await pgQuoteView(+p[1]);
     else if(p[0]==='quotes') await pgQuotes(qs);
-    else if(p[0]==='customers') await pgCustomers();
-    else if(p[0]==='items') await pgItems();
+    else if(p[0]==='customers') await pgCustomers(qs);
+    else if(p[0]==='items') await pgItems(qs);
     else if(p[0]==='reports') await pgReports();
     else if(p[0]==='settings') await pgSettings();
     else location.hash='#/dashboard';
@@ -4596,31 +4603,57 @@ function payInfoModal(){
 }
 function invTable(rows){
   return `<div class="tbl-wrap"><table class="tbl t-doc"><thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th class="r">Amount</th><th class="r">Balance</th><th>Status</th></tr></thead><tbody>
-  ${rows.map(i=>`<tr class="click" data-go="#/invoices/${i.id}"><td class="strong c-no">${esc(i.number)}</td><td class="c-name"><span class="cut">${esc(i.customer_name)}</span></td><td class="muted c-date">${fmtDate(i.issue_date)}</td><td class="muted c-due"><span class="ml">Due</span> ${fmtDate(i.due_date)}</td>
+  ${rows.map(i=>`<tr class="click" data-go="#/invoices/${i.id}"><td class="strong c-no">${esc(i.number)}</td><td class="c-name"><span class="cut">${esc(i.customer_name)}</span></td><td class="muted c-date">${fmtDate(i.issue_date)}</td><td class="muted c-due ${i.due_date?'':'none'}"><span class="ml">Due</span> ${fmtDate(i.due_date)}</td>
    <td class="r strong c-amt">${money(i.total)}</td><td class="r c-bal ${i.display_status!=='void'&&i.balance>0&&i.balance<i.total?'':'same'}"><span class="ml">Balance</span> ${money(i.balance)}</td><td class="c-st">${chip(i.display_status)}</td></tr>`).join('')}</tbody></table></div>`;
 }
-function bindRows(){$$('[data-go]').forEach(r=>r.onclick=()=>location.hash=r.dataset.go)}
+function bindRows(){$$('[data-go]').forEach(r=>r.onclick=()=>{LISTS.open=r.dataset.go;location.hash=r.dataset.go})}
+// Long lists come in pages. Filter, search and page stay in the address, so "back" returns to the same place.
+const PER=25,LISTS={};
+function paged(rows,p){
+  const n=Math.max(1,Math.ceil(rows.length/PER));p=Math.min(Math.max(1,parseInt(p)||1),n);
+  const a=(p-1)*PER,b=Math.min(a+PER,rows.length),num=x=>x.toLocaleString('en-US');
+  return {p,rows:rows.slice(a,b),html:n<2?'':`<div class="pager"><span class="muted">${num(a+1)}–${num(b)} of ${num(rows.length)}</span><div>
+    <button class="btn sm" data-pg="${p-1}" ${p<2?'disabled':''} title="Previous">${ic('back',15)}<span>Previous</span></button>
+    <select class="in" title="Go to page">${Array.from({length:n},(_,i)=>`<option value="${i+1}" ${i+1===p?'selected':''}>Page ${i+1} of ${n}</option>`).join('')}</select>
+    <button class="btn sm" data-pg="${p+1}" ${p>=n?'disabled':''} title="Next"><span>Next</span>${ic('right',15)}</button></div></div>`};
+}
+function bindPager(box,go){
+  const turn=p=>{go(+p);const y=box.getBoundingClientRect().top;if(y<0)window.scrollBy(0,y-12)};
+  $$('.pager [data-pg]',box).forEach(b=>b.onclick=()=>turn(b.dataset.pg));
+  const s=$('.pager select',box);if(s)s.onchange=()=>turn(s.value);
+}
+function keepPlace(list,st){
+  const q=new URLSearchParams();if(st.f&&st.f!=='all')q.set('f',st.f);if(st.q)q.set('q',st.q);if(st.p>1)q.set('p',st.p);
+  LISTS[list]='#/'+list+(String(q)?'?'+q:'');
+  if(location.hash!==LISTS[list])try{history.replaceState(null,'',LISTS[list])}catch(e){}
+}
+function backToRow(){  // coming back from an invoice: show the row that was opened
+  const r=LISTS.open&&$$('[data-go]').find(x=>x.dataset.go===LISTS.open);LISTS.open='';
+  if(r&&r.getBoundingClientRect().bottom>innerHeight-90)r.scrollIntoView({block:'center'});
+}
 
 /* ------------------------------------------------------------------ invoices list */
 async function pgInvoices(qs){
   const all=await api('GET','/api/invoices');
-  let f=qs.get('f')||'all',q='';
+  let f=qs.get('f')||'all',q=qs.get('q')||'',p=qs.get('p');
   const groups={all:()=>true,draft:i=>i.display_status==='draft',unpaid:i=>['sent','partial','overdue'].includes(i.display_status),overdue:i=>i.display_status==='overdue',paid:i=>i.display_status==='paid'};
   const names={all:'All',draft:'Draft',unpaid:'Unpaid',overdue:'Overdue',paid:'Paid'};
   page('Invoices',`${all.length?`<button class="btn" id="expBtn" title="Export all invoices to Excel (CSV)">${ic('sheet',15)} Export</button>`:''}<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`,`<div class="card">
     <div class="toolbar"><div class="tabs" id="tabs"></div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search number or customer…"></div></div><div id="list"></div></div>`);
+  if(!groups[f])f='all';
   const draw=()=>{
     $('#tabs').innerHTML=Object.keys(groups).map(k=>`<button data-f="${k}" class="${k===f?'on':''}">${names[k]}<span class="n">${all.filter(groups[k]).length}</span></button>`).join('');
-    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;draw()});
+    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;p=1;draw()});
     const ql=q.toLowerCase();
     const rows=all.filter(groups[f]).filter(i=>!ql||i.number.toLowerCase().includes(ql)||i.customer_name.toLowerCase().includes(ql));
-    $('#list').innerHTML=rows.length?invTable(rows):(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
+    const pg=paged(rows,p);p=pg.p;keepPlace('invoices',{f,q,p});
+    $('#list').innerHTML=rows.length?invTable(pg.rows)+pg.html:(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
       emptyState('file','No invoices yet','Create your first invoice — it only takes a minute.',`<a class="btn primary" href="#/invoices/new">${ic('plus',16)} New invoice</a>`));
-    bindRows();
+    bindRows();bindPager($('#list'),x=>{p=x;draw()});
   };
-  $('#q').oninput=e=>{q=e.target.value;draw()};
+  $('#q').value=q;$('#q').oninput=e=>{q=e.target.value;p=1;draw()};
   const eb=$('#expBtn');if(eb)eb.onclick=()=>exportCsv('invoices');
-  draw();
+  draw();backToRow();
 }
 
 /* ------------------------------------------------------------------ invoice editor */
@@ -4771,7 +4804,7 @@ async function pgView(id,qs){
         ${inv.quote?`<div class="kv"><span>From quotation</span><b><a href="#/quotes/${inv.quote.id}" style="color:var(--accent)">${esc(inv.quote.number)}</a></b></div>`:''}
       </div></div>
     </div></div>`,
-  `<a href="#/invoices">Invoices</a>${ic('right',13)}<span>${esc(inv.number)}</span>`);
+  `<a href="${LISTS.invoices||'#/invoices'}">Invoices</a>${ic('right',13)}<span>${esc(inv.number)}</span>`);
 
   const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
   const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-2*parseFloat(getComputedStyle(wrap).paddingLeft);const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
@@ -4893,23 +4926,25 @@ function quoteTable(rows){
 }
 async function pgQuotes(qs){
   const all=await api('GET','/api/quotes');
-  let f=qs.get('f')||'all',q='';
+  let f=qs.get('f')||'all',q=qs.get('q')||'',p=qs.get('p');
   const groups={all:()=>true,draft:i=>i.display_status==='draft',sent:i=>i.display_status==='sent',accepted:i=>['accepted','invoiced'].includes(i.display_status),closed:i=>['declined','expired'].includes(i.display_status)};
   const names={all:'All',draft:'Draft',sent:'Waiting for reply',accepted:'Accepted',closed:'Declined / expired'};
   const newBtn=`<a class="btn primary" href="#/quotes/new">${ic('plus',16)} New quotation</a>`;
   page('Quotations',newBtn,`<div class="card">
     <div class="toolbar"><div class="tabs" id="tabs"></div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search number or customer…"></div></div><div id="list"></div></div>`);
+  if(!groups[f])f='all';
   const draw=()=>{
     $('#tabs').innerHTML=Object.keys(groups).map(k=>`<button data-f="${k}" class="${k===f?'on':''}">${names[k]}<span class="n">${all.filter(groups[k]).length}</span></button>`).join('');
-    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;draw()});
+    $$('#tabs button').forEach(b=>b.onclick=()=>{f=b.dataset.f;p=1;draw()});
     const ql=q.toLowerCase();
     const rows=all.filter(groups[f]).filter(i=>!ql||i.number.toLowerCase().includes(ql)||i.customer_name.toLowerCase().includes(ql));
-    $('#list').innerHTML=rows.length?quoteTable(rows):(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
+    const pg=paged(rows,p);p=pg.p;keepPlace('quotes',{f,q,p});
+    $('#list').innerHTML=rows.length?quoteTable(pg.rows)+pg.html:(all.length?emptyState('search','Nothing found','Try another filter or search term.'):
       emptyState('quote','No quotations yet','Send your price first. When the customer agrees, turn the quotation into an invoice with one click.',newBtn));
-    bindRows();
+    bindRows();bindPager($('#list'),x=>{p=x;draw()});
   };
-  $('#q').oninput=e=>{q=e.target.value;draw()};
-  draw();
+  $('#q').value=q;$('#q').oninput=e=>{q=e.target.value;p=1;draw()};
+  draw();backToRow();
 }
 async function pgQuoteView(id){
   const qt=await api('GET','/api/quotes/'+id);
@@ -4946,7 +4981,7 @@ async function pgQuoteView(id){
         <div class="kv"><span>Valid until</span><b>${fmtDate(qt.valid_until)}</b></div>
       </div></div>
     </div></div>`,
-  `<a href="#/quotes">Quotations</a>${ic('right',13)}<span>${esc(qt.number)}</span>`);
+  `<a href="${LISTS.quotes||'#/quotes'}">Quotations</a>${ic('right',13)}<span>${esc(qt.number)}</span>`);
 
   const frame=$('#docFrame'),wrap=$('#sheetWrap'),sc=$('#sheetScale');
   const fit=()=>{if(!document.body.contains(wrap))return ro.disconnect();const w=wrap.clientWidth-2*parseFloat(getComputedStyle(wrap).paddingLeft);const s=Math.min(1,w/794);sc.style.transform=`scale(${s})`;
@@ -5018,20 +5053,22 @@ function customerModal(c,onSaved,intro){
       <input type="hidden" name="id_type" value="${esc(c.id_type||'')}"><input type="hidden" name="id_no" value="${esc(c.id_no||'')}"><input type="hidden" name="sst_no" value="${esc(c.sst_no||'')}">`}`,
     onOk:async el=>{const f=formData(el);const r=await api(c.id?'PUT':'POST',c.id?'/api/customers/'+c.id:'/api/customers',f);toast(c.id?'Customer saved':'Customer added');onSaved&&onSaved(r)}});
 }
-async function pgCustomers(){
-  const list=await api('GET','/api/customers');let q='';
+async function pgCustomers(qs){
+  const list=await api('GET','/api/customers');let q=qs.get('q')||'',p=qs.get('p');
   page('Customers',`<button class="btn primary" id="addC">${ic('plus',16)} New customer</button>`,`<div class="card">
     ${list.length?`<div class="toolbar"><div class="muted">${list.length} customer${list.length===1?'':'s'}</div><div class="search">${ic('search',16)}<input class="in" id="q" placeholder="Search customers…"></div></div>`:''}<div id="list"></div></div>`);
   const draw=()=>{
     const ql=q.toLowerCase();const rows=list.filter(c=>!ql||[c.name,c.company,c.email,c.phone].join(' ').toLowerCase().includes(ql));
+    const pg=paged(rows,p);p=pg.p;keepPlace('customers',{q,p});
     $('#list').innerHTML=!list.length?emptyState('users','No customers yet','Add the people and businesses you bill. Their details are filled in automatically on each invoice.',`<button class="btn primary" id="addC2">${ic('plus',16)} Add your first customer</button>`)
      :!rows.length?emptyState('search','Nothing found','Try another search term.'):
      `<div class="tbl-wrap"><table class="tbl t-cust"><thead><tr><th>Name</th><th>Contact</th><th class="r">Invoices</th><th class="r">Outstanding</th><th class="r" style="width:250px"></th></tr></thead><tbody>
-     ${rows.map(c=>`<tr><td class="c-name"><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;flex-shrink:0;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
+     ${pg.rows.map(c=>`<tr><td class="c-name"><div style="display:flex;align-items:center;gap:12px"><div class="av" style="width:36px;height:36px;flex-shrink:0;border-radius:11px;background:var(--accent-soft);color:var(--accent);display:grid;place-items:center;font-weight:700;font-size:13px">${esc(initials(c.name))}</div>
        <div style="min-width:0"><div class="strong cut">${esc(c.name)}</div><div class="muted cut" style="font-size:12.5px">${esc(c.company||'')}</div></div></div></td>
        <td class="c-con"><div class="cut">${esc(c.email||'—')}</div><div class="muted" style="font-size:12.5px">${esc(c.phone||'')}</div></td>
        <td class="r c-cnt">${c.invoice_count}</td><td class="r strong c-out" style="${c.outstanding?'color:var(--amber)':''}">${money(c.outstanding)}</td>
-       <td class="r c-act" style="white-space:nowrap">${c.outstanding?`<button class="btn sm" data-soa="${c.id}" title="Send this customer a list of their unpaid invoices">${ic('send',13)} Statement</button>`:''}<a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`;
+       <td class="r c-act" style="white-space:nowrap">${c.outstanding?`<button class="btn sm" data-soa="${c.id}" title="Send this customer a list of their unpaid invoices">${ic('send',13)} Statement</button>`:''}<a class="icon-btn" href="#/invoices/new?customer=${c.id}" title="New invoice">${ic('file',16)}</a><button class="icon-btn" data-edit="${c.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${c.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`+pg.html;
+    bindPager($('#list'),x=>{p=x;draw()});
     const a2=$('#addC2');if(a2)a2.onclick=()=>customerModal(null,()=>route());
     $$('[data-edit]').forEach(b=>b.onclick=()=>customerModal(list.find(c=>c.id==b.dataset.edit),()=>route()));
     $$('[data-soa]').forEach(b=>b.onclick=()=>{const c=list.find(c=>c.id==b.dataset.soa);
@@ -5041,7 +5078,7 @@ async function pgCustomers(){
       try{await api('DELETE','/api/customers/'+c.id);toast('Customer deleted');route()}catch(e){fail(e)}});
   };
   $('#addC').onclick=()=>customerModal(null,()=>route());
-  const qi=$('#q');if(qi)qi.oninput=e=>{q=e.target.value;draw()};
+  const qi=$('#q');if(qi){qi.value=q;qi.oninput=e=>{q=e.target.value;p=1;draw()}}
   draw();
 }
 
@@ -5177,8 +5214,8 @@ function renderReport(d){
         ${hbars(d.methods,x=>x.amount,x=>x.method,x=>`${x.count} payment${x.count===1?'':'s'}`,'No payments received in this period.')}</div></div>
     </div>
     <div class="card" style="margin-top:16px"><div class="card-h" style="padding-bottom:14px"><h3>Invoices in this period</h3><span class="muted" style="font-size:13px">Drafts and void invoices are not counted</span></div>
-      ${d.invoices.length?invTable(d.invoices.slice().reverse()):emptyState('chart','No invoices in this period','Pick another month or year, or choose a custom date range.')}</div>`;
-  bindRows();
+      ${d.invoices.length?'<div id="rList"></div>':emptyState('chart','No invoices in this period','Pick another month or year, or choose a custom date range.')}</div>`;
+  if($('#rList')){const all=d.invoices.slice().reverse();const draw=p=>{const pg=paged(all,p);$('#rList').innerHTML=invTable(pg.rows)+pg.html;bindRows();bindPager($('#rList'),draw)};draw(1)}
 }
 
 /* ------------------------------------------------------------------ items */
@@ -5192,12 +5229,13 @@ function productModal(p){
       :`<input type="hidden" name="class_code" value="${esc(p.class_code||'')}">`}`,
     onOk:async el=>{const f=formData(el);f.price=toCents(f.price);await api(p.id?'PUT':'POST',p.id?'/api/products/'+p.id:'/api/products',f);toast(p.id?'Item saved':'Item added');route()}});
 }
-async function pgItems(){
-  const list=await api('GET','/api/products');
+async function pgItems(qs){
+  const list=await api('GET','/api/products'),pg=paged(list,qs.get('p'));keepPlace('items',{p:pg.p});
   page('Items',`<button class="btn primary" id="addP">${ic('plus',16)} New item</button>`,`<div class="card">${!list.length?emptyState('box','No saved items yet','Save the products and services you sell often, then pick them while creating an invoice.',`<button class="btn primary" id="addP2">${ic('plus',16)} Add your first item</button>`):
    `<div class="tbl-wrap"><table class="tbl t-item"><thead><tr><th>Item</th><th>Unit</th><th class="r">Price</th><th class="r" style="width:110px"></th></tr></thead><tbody>
-   ${list.map(p=>`<tr><td class="c-name"><div class="strong">${esc(p.name)}</div><div class="muted" style="font-size:12.5px;white-space:pre-line">${esc(p.description)}</div></td><td class="muted c-unit">${esc(p.unit||'—')}</td><td class="r strong c-price">${money(p.price)}</td>
-   <td class="r c-act"><button class="icon-btn" data-edit="${p.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${p.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>`}</div>`);
+   ${pg.rows.map(p=>`<tr><td class="c-name"><div class="strong">${esc(p.name)}</div><div class="muted" style="font-size:12.5px;white-space:pre-line">${esc(p.description)}</div></td><td class="muted c-unit">${esc(p.unit||'—')}</td><td class="r strong c-price">${money(p.price)}</td>
+   <td class="r c-act"><button class="icon-btn" data-edit="${p.id}" title="Edit">${ic('edit',16)}</button><button class="icon-btn del" data-del="${p.id}" title="Delete">${ic('trash',16)}</button></td></tr>`).join('')}</tbody></table></div>${pg.html}`}</div>`);
+  bindPager($('#main'),x=>{keepPlace('items',{p:x});route()});
   [$('#addP'),$('#addP2')].forEach(b=>b&&(b.onclick=()=>productModal()));
   $$('[data-edit]').forEach(b=>b.onclick=()=>productModal(list.find(p=>p.id==b.dataset.edit)));
   $$('[data-del]').forEach(b=>b.onclick=async()=>{if(!await confirmBox('Delete item?','Existing invoices are not affected.'))return;
@@ -6030,6 +6068,9 @@ Object.assign(TR.ms,{
 "Drafts and void invoices are not counted": "Draf dan invois batal tidak dikira",
 "From invoices issued in this period": "Daripada invois yang dikeluarkan dalam tempoh ini",
 "Payments dated in this period": "Bayaran bertarikh dalam tempoh ini",
+"Previous": "Sebelum",
+"Next": "Seterusnya",
+"Go to page": "Pergi ke halaman",
 "New vs previous period": "Baharu vs tempoh sebelumnya",
 "Unpaid (not due)": "Belum dibayar (belum tamat)",
 "No change vs previous period": "Tiada perubahan berbanding tempoh sebelumnya",
@@ -6562,6 +6603,9 @@ Object.assign(TR.zh,{
 "Drafts and void invoices are not counted": "不计草稿和作废发票",
 "From invoices issued in this period": "来自本期开出的发票",
 "Payments dated in this period": "本期日期的收款",
+"Previous": "上一页",
+"Next": "下一页",
+"Go to page": "跳到",
 "New vs previous period": "本期新增",
 "Unpaid (not due)": "未付（未到期）",
 "No change vs previous period": "与上期持平",
@@ -6751,8 +6795,8 @@ TRX.zh.push([/^(\d+) of (\d+) done — nice!$/,"已完成 $1/$2，很好！"],
 [/^Load your data from$/,"从这个文件载入资料："]);
 Object.assign(TR.ms,{"Switch company": "Tukar syarikat", "Your companies": "Syarikat anda", "New company": "Syarikat baharu", "Add a company": "Tambah syarikat", "Manage companies": "Urus syarikat", "Companies": "Syarikat", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "Setiap syarikat ada invois, pelanggan, penomboran dan tetapan sendiri. Tukar dari sudut kiri bawah.", "Open now": "Sedang dibuka", "Open": "Buka", "Delete company": "Padam syarikat", "Only one company. Add another to switch between them from the bottom-left corner.": "Hanya satu syarikat. Tambah satu lagi untuk bertukar antara syarikat dari sudut kiri bawah.", "Delete this company?": "Padam syarikat ini?", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "Semua invois, pelanggan, item dan tetapannya akan dibuang daripada Eazy Invoice. Satu salinan fail data disimpan dalam folder deleted-companies.", "Type the company name to delete": "Taip nama syarikat untuk memadam", "To confirm, type the company name below:": "Untuk mengesahkan, taip nama syarikat di bawah:", "Company name": "Nama syarikat", "That company's password": "Kata laluan syarikat itu", "This company is protected by a password.": "Syarikat ini dilindungi kata laluan.", "The company name does not match. Type it exactly as shown.": "Nama syarikat tidak sepadan. Taip tepat seperti yang ditunjukkan.", "Wrong password for that company.": "Kata laluan salah untuk syarikat itu.", "Open another company first. The company you are using cannot be deleted.": "Buka syarikat lain dahulu. Syarikat yang sedang digunakan tidak boleh dipadam.", "This is your only company.": "Ini satu-satunya syarikat anda.", "That company was not found.": "Syarikat itu tidak dijumpai.", "Open another company": "Buka syarikat lain", "Add a new company": "Tambah syarikat baharu", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "Ia ada invois, pelanggan, penomboran dan tetapan sendiri. Mulakan dengan namanya — yang lain boleh kemudian.", "Password protected": "Dilindungi kata laluan"});
 Object.assign(TR.zh,{"Switch company": "切换公司", "Your companies": "你的公司", "New company": "新公司", "Add a company": "添加公司", "Manage companies": "管理公司", "Companies": "公司", "Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.": "每家公司有自己的发票、客户、编号和设置。在左下角切换。", "Open now": "使用中", "Open": "打开", "Delete company": "删除公司", "Only one company. Add another to switch between them from the bottom-left corner.": "目前只有一家公司。添加另一家后，就能在左下角切换。", "Delete this company?": "删除这家公司？", "All its invoices, customers, items and settings will be removed from Eazy Invoice. A copy of the data file is kept in the deleted-companies folder.": "它的所有发票、客户、商品和设置都会从 Eazy Invoice 移除。资料文件会另存一份在 deleted-companies 文件夹里。", "Type the company name to delete": "输入公司名称来删除", "To confirm, type the company name below:": "请在下面输入公司名称来确认：", "Company name": "公司名称", "That company's password": "这家公司的密码", "This company is protected by a password.": "这家公司设了密码。", "The company name does not match. Type it exactly as shown.": "公司名称不一致，请照上面显示的输入。", "Wrong password for that company.": "这家公司的密码不对。", "Open another company first. The company you are using cannot be deleted.": "请先打开另一家公司。正在使用的公司不能删除。", "This is your only company.": "这是你唯一的公司。", "That company was not found.": "找不到这家公司。", "Open another company": "打开另一家公司", "Add a new company": "添加新公司", "It gets its own invoices, customers, numbering and settings. Start with its name — the rest can come later.": "它会有自己的发票、客户、编号和设置。先填公司名称，其他的以后再补。", "Password protected": "已设密码"});
-TRX.ms.push([/^([▲▼]) (\d+)% vs previous period$/,"$1 $2% berbanding tempoh sebelumnya"],[/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^v(\d\S*) · Check for updates$/,"v$1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
-TRX.zh.push([/^([▲▼]) (\d+)% vs previous period$/,"比上期 $1 $2%"],[/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^v(\d\S*) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
+TRX.ms.push([/^([\d,]+–[\d,]+) of ([\d,]+)$/,"$1 daripada $2"],[/^Page (\d+) of (\d+)$/,"Halaman $1 / $2"],[/^([▲▼]) (\d+)% vs previous period$/,"$1 $2% berbanding tempoh sebelumnya"],[/^Switched to (.+)$/,"Ditukar ke $1"],[/^(.+) deleted$/,"$1 dipadam"],[/^v(\d\S*) · Check for updates$/,"v$1 · Semak kemas kini"],[/^(.*) · Password protected$/,"$1 · Dilindungi kata laluan"]);
+TRX.zh.push([/^([\d,]+–[\d,]+) of ([\d,]+)$/,"第 $1 条，共 $2 条"],[/^Page (\d+) of (\d+)$/,"第 $1 / $2 页"],[/^([▲▼]) (\d+)% vs previous period$/,"比上期 $1 $2%"],[/^Switched to (.+)$/,"已切换到 $1"],[/^(.+) deleted$/,"已删除 $1"],[/^v(\d\S*) · Check for updates$/,"版本 $1 · 检查更新"],[/^(.*) · Password protected$/,"$1 · 已设密码"]);
 Object.assign(TR.ms,{"This is the company you are using. Eazy Invoice opens your other company first.": "Ini syarikat yang sedang digunakan. Eazy Invoice akan membuka syarikat lain dahulu.", "This is your only company. Eazy Invoice then starts with the set-up screen.": "Ini satu-satunya syarikat anda. Eazy Invoice kemudian bermula dengan skrin persediaan.", "Shortcut added to the desktop": "Pintasan ditambah ke desktop", "On the desktop": "Di desktop", "Reset Eazy Invoice?": "Set semula Eazy Invoice?", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice bermula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies — tiada yang dipadam, dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm": "Taip RESET untuk mengesahkan", "To confirm, type RESET below.": "Untuk mengesahkan, taip RESET di bawah.", "Confirm": "Sahkan", "Reset Eazy Invoice": "Set semula Eazy Invoice", "Reset Eazy Invoice…": "Set semula Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "Mula semula seperti baru dipasang. Setiap syarikat dipindahkan ke folder deleted-companies (tiada yang dipadam), dan skrin persediaan menawarkan untuk membawanya kembali.", "Type RESET to confirm.": "Taip RESET untuk mengesahkan.", "Desktop shortcut": "Pintasan desktop", "Add a desktop shortcut": "Tambah pintasan desktop", "Earlier data found on this computer": "Data lama dijumpai di komputer ini", "Bring a company back with all its invoices and customers, or start fresh below.": "Bawa kembali syarikat dengan semua invois dan pelanggannya, atau mula baharu di bawah.", "Bring back": "Bawa kembali", "Shortcut on the desktop": "Pintasan di desktop", "Add a shortcut to the desktop": "Tambah pintasan ke desktop", "Data can only be brought back into a new, empty company.": "Data hanya boleh dibawa kembali ke syarikat baharu yang kosong.", "That data was not found.": "Data itu tidak dijumpai.", "Desktop shortcuts can be made by the Windows app only.": "Pintasan desktop hanya boleh dibuat oleh aplikasi Windows.", "Could not make the shortcut on the desktop.": "Pintasan tidak dapat dibuat di desktop."});
 Object.assign(TR.zh,{"This is the company you are using. Eazy Invoice opens your other company first.": "这是你正在使用的公司。Eazy Invoice 会先打开你的另一家公司。", "This is your only company. Eazy Invoice then starts with the set-up screen.": "这是你唯一的公司。删除后 Eazy Invoice 会回到初始设置页面。", "Shortcut added to the desktop": "已在桌面添加快捷方式", "On the desktop": "已在桌面", "Reset Eazy Invoice?": "重置 Eazy Invoice？", "Eazy Invoice starts again like a new install. Every company is moved to the deleted-companies folder — nothing is erased, and the set-up screen offers to bring it back.": "Eazy Invoice 会像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹——资料不会被删掉，设置页面会询问你要不要导入回来。", "Type RESET to confirm": "输入 RESET 来确认", "To confirm, type RESET below.": "请在下面输入 RESET 来确认。", "Confirm": "确认", "Reset Eazy Invoice": "重置 Eazy Invoice", "Reset Eazy Invoice…": "重置 Eazy Invoice…", "Start again like a new install. Every company is moved to the deleted-companies folder (nothing is erased), and the set-up screen offers to bring it back.": "像刚安装时一样重新开始。所有公司都会移到 deleted-companies 文件夹（资料不会被删掉），设置页面会询问你要不要导入回来。", "Type RESET to confirm.": "请输入 RESET 来确认。", "Desktop shortcut": "桌面快捷方式", "Add a desktop shortcut": "添加桌面快捷方式", "Earlier data found on this computer": "在这台电脑上找到以前的资料", "Bring a company back with all its invoices and customers, or start fresh below.": "可以把公司连同发票和客户一起导入回来，或在下面重新开始。", "Bring back": "导入", "Shortcut on the desktop": "已在桌面添加快捷方式", "Add a shortcut to the desktop": "在桌面添加快捷方式", "Data can only be brought back into a new, empty company.": "资料只能导入到新的空白公司。", "That data was not found.": "找不到这份资料。", "Desktop shortcuts can be made by the Windows app only.": "只有 Windows 版可以建立桌面快捷方式。", "Could not make the shortcut on the desktop.": "无法在桌面建立快捷方式。"});
 TRX.ms.push([/^Welcome back, (.+)$/,"Selamat kembali, $1"],[/^(\d+) invoices · (\d+) customers · kept (\S+)( · Password protected)?$/,(m,a,b,c,d)=>`${a} invois · ${b} pelanggan · disimpan ${c}${d?' · Dilindungi kata laluan':''}`]);

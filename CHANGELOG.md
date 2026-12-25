@@ -6,6 +6,27 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.5.2
+
+- Long lists now come in pages of 25: invoices, quotations, customers, items and the invoices in a report. You can jump to any page, and going back from an invoice returns to the same page, filter and search.
+- On a phone the page can no longer be zoomed by accident, which pushed the bottom bar partly off the screen. To look at an invoice up close, open its PDF.
+- The bottom bar leaves room for the phone's own gesture bar.
+- A customer name without spaces, such as an e-mail address, no longer makes the invoice page wider than the phone.
+
+### 中文
+
+- 长列表现在分页显示，每页 25 条：发票、报价单、客户、商品，还有报表里的发票。可以直接跳到任何一页；从发票返回时，会回到原来的页数、分类和搜索。
+- 手机上不会再不小心放大页面，之前放大会把底部导航推出屏幕一截。想看清楚发票细节，可以打开 PDF。
+- 底部导航会避开手机自己的手势条。
+- 客户名是一长串没有空格的字（例如 e-mail）时，发票页不会再比手机屏幕宽。
+
+### Bahasa Melayu
+
+- Senarai panjang kini dibahagi kepada halaman, 25 setiap halaman: invois, sebut harga, pelanggan, item dan invois dalam laporan. Anda boleh terus ke mana-mana halaman, dan apabila kembali dari invois, anda berada di halaman, tapisan dan carian yang sama.
+- Di telefon, halaman tidak lagi boleh dizum secara tidak sengaja, yang sebelum ini menolak bar bawah keluar dari skrin. Untuk melihat invois dengan lebih dekat, buka PDFnya.
+- Bar bawah memberi ruang untuk bar gerak isyarat telefon.
+- Nama pelanggan tanpa ruang, seperti alamat e-mel, tidak lagi menjadikan halaman invois lebih lebar daripada telefon.
+
 ## 2.5.1
 
 - The web version now fits a phone. The main pages are in a bar at the bottom, and "More" opens the rest, including switching company, logging out and checking for updates, which could not be reached on a phone before.
