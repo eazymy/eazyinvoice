@@ -6,6 +6,18 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## Next
+
+- A new version now pops up within minutes of opening the app, not up to 6 hours later.
+
+### 中文
+
+- 有新版本时，打开后几分钟内就会弹窗提醒，不用再等最多 6 小时。
+
+### Bahasa Melayu
+
+- Versi baharu kini dipaparkan dalam beberapa minit selepas aplikasi dibuka, bukan sehingga 6 jam kemudian.
+
 ## 2.5.0
 
 - New in the web version: **import from Crater**. Customers, items, invoices, payments and estimates come over with the same numbers and the same totals. Crater is only read, nothing in it changes. (Settings → Data & export, needs Crater 5 or 6)

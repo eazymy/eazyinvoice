@@ -36,7 +36,7 @@ function download(string $url, string $file, int $timeout, int $max): string
 function manifest(bool $force): array
 {
     $file = store_dir('update.json');
-    if ($force || !is_file($file) || time() - filemtime($file) > 6 * 3600) {
+    if ($force || !is_file($file) || time() - filemtime($file) > 600) {
         try {
             download(EZ['update_url'], "$file.new", 15, 200000);
         } catch (RuntimeException $e) {

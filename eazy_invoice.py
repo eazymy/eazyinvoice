@@ -2167,7 +2167,7 @@ def fetch_manifest():
 
 def check_update(force=False):
     cached = STATE.get("update")
-    if cached and not force and time.time() - cached["at"] < 6 * 3600:
+    if cached and not force and time.time() - cached["at"] < 600:
         return cached["info"]
     m = fetch_manifest()
     i18n = m.get("notes_i18n") if isinstance(m.get("notes_i18n"), dict) else {}
@@ -5260,7 +5260,7 @@ function exportCsv(kind){
 }
 
 /* ------------------------------------------------------------------ updates */
-// Checks GitHub when the app opens and every few hours while it stays open (the server caches for 6 h).
+// Checks GitHub when the app opens, when its window is opened again and every hour (the server asks at most every 10 minutes).
 // A new version pops up once per version per run; "Later" leaves the sidebar card. Never interrupts an open
 // dialog or invoice editing: then it waits for the next page change.
 let updInfo=null,updPopped='';
@@ -5273,7 +5273,8 @@ function maybePopUpd(){
   updPopped=updInfo.latest;updateModal(updInfo);
 }
 window.addEventListener('hashchange',()=>setTimeout(maybePopUpd,500));
-setInterval(autoUpdateCheck,3*3600*1000);
+setInterval(autoUpdateCheck,3600*1000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.version&&$('#main'))autoUpdateCheck()});
 function showUpdBadge(){
   if(!updInfo||!$('.side-foot')||$('#updCard'))return;
   const el=document.createElement('button');el.id='updCard';el.className='upd-card';
