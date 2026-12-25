@@ -107,7 +107,7 @@ function peek_number(Store $db, string $kind, ?int &$n = null): string
     $n = max(to_int($s[$nkey], 1), 1);
     while (true) {
         $num = $s[$pkey] . str_pad((string)$n, $pad, '0', STR_PAD_LEFT);
-        if (!$db->row("SELECT id FROM {{$table}} WHERE $col=? COLLATE NOCASE", [$num])) {
+        if (!$db->row("SELECT id FROM {{$table}} WHERE $col COLLATE NOCASE=?", [$num])) {
             return $num;
         }
         $n++;
@@ -418,7 +418,7 @@ function document_fields(string $table, string $word, string $endCol, int $id): 
         throw new ApiError('That number is too long.');
     }
     // INV-1 and inv-1 count as the same number; a document that keeps its own number can always be saved (older data may hold both)
-    if (db()->row("SELECT id FROM {{$table}} WHERE number=? COLLATE NOCASE AND id<>?
+    if (db()->row("SELECT id FROM {{$table}} WHERE number COLLATE NOCASE=? AND id<>?
         AND NOT EXISTS (SELECT 1 FROM {{$table}} me WHERE me.id=? AND me.number=?)", [$number, $id, $id, $number])) {
         throw new ApiError("$word number $number is already used.");
     }
