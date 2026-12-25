@@ -6,6 +6,24 @@ To release: raise `APP_VERSION` in `eazy_invoice.py`, add a section here with th
 Write English first. Optionally add `### 中文` and/or `### Bahasa Melayu` parts under it: users see the notes in
 their app language, and English when there is none for it.
 
+## 2.4.0
+
+- New: **web version**. Upload it to your own website (cPanel, aaPanel or any hosting with PHP 8.1+), open the page and choose a password. No commands and no database to create. Works on your phone too.
+- The web version keeps its data in SQLite, or in MySQL / MariaDB if you prefer.
+- Backups move both ways between the Windows app and the web version.
+
+### 中文
+
+- 新增**网页版**：上传到自己的网站（cPanel、aaPanel 或任何支持 PHP 8.1 以上的主机），打开网址设一个密码就能用。不用打命令，不用建数据库，手机也能开发票。
+- 网页版默认用 SQLite，也可以选择 MySQL / MariaDB。
+- Windows 版和网页版的备份可以互相恢复。
+
+### Bahasa Melayu
+
+- Baharu: **versi web**. Muat naik ke laman web anda sendiri (cPanel, aaPanel atau mana-mana hosting dengan PHP 8.1+), buka halaman dan pilih kata laluan. Tiada arahan, tiada pangkalan data perlu dicipta. Boleh digunakan di telefon juga.
+- Versi web menyimpan data dalam SQLite, atau MySQL / MariaDB jika anda mahu.
+- Sandaran boleh dipindahkan antara aplikasi Windows dan versi web.
+
 ## 2.3.2
 
 - Three invoice styles: Classic, Minimal and Bold. Pick one when you set up, or any time in Settings → Appearance.

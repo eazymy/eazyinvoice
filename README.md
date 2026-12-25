@@ -41,7 +41,21 @@ making the first invoice a minute later. A short checklist on the dashboard show
 | **Privacy** | Runs only on your computer. Optional password lock |
 | **Tray** | Closing the window keeps it ready next to the clock; right-click → Quit |
 
-## Get started
+## Two ways to use it
+
+| | Windows app | Web version |
+|---|---|---|
+| **For** | One computer | Phone, tablet and any computer, from your own website |
+| **Needs** | Windows 10/11 | Any hosting with PHP 8.1+ (cPanel, aaPanel, …) |
+| **Install** | Download, double-click | Upload a zip, open the page, choose a password. No commands |
+| **Data** | On your computer | On your own hosting (SQLite, or MySQL / MariaDB) |
+
+Both have the same screens and features, and a backup made in one can be restored in the other.
+
+**Web version:** download `eazy-invoice-web.zip` from the [latest release](https://github.com/eazymy/eazyinvoice/releases/latest)
+and follow the [installation guide](docs/web-install.md) ([中文安装说明](docs/web-install.zh.md)).
+
+## Get started with the Windows app
 
 **Windows:** download `Eazy-Invoice.exe` from the [latest release](https://github.com/eazymy/eazyinvoice/releases/latest) and double-click it.
 
@@ -65,6 +79,16 @@ for each company (it starts the app with `--company <id>`).
 Options: `--port 8799` · `--data-dir <folder>` (or `EAZY_DATA_DIR`) · `--browser` (use the browser instead of the window) · `--no-browser` (server only)
 
 > Coming from **Tommy Invoice**? Your data is copied over automatically the first time Eazy Invoice starts.
+
+## Building the web version
+
+```bash
+python build-tools/build_web.py    # makes dist/eazy-invoice-web.zip
+python build-tools/test_web.py     # sends the same requests to the desktop app and the web version and compares the answers
+```
+
+The PHP side is in `web/`. The screens, translations, document texts and table layout come from `eazy_invoice.py`, so they are
+written once. A change to a rule or calculation has to be made in both; the test shows where the two differ.
 
 ## Building the Windows app
 

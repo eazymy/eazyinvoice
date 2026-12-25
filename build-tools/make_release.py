@@ -2,7 +2,8 @@
 
 Creates dist/release/ with:
   Eazy-Invoice.exe   - the app (upload as a release asset)
-  latest.json        - version + download link + SHA-256 (upload as a release asset too)
+  eazy-invoice-web.zip - the web version, if build_web.py made it (release asset)
+  latest.json        - version + download links + SHA-256 (upload as a release asset too)
 
 Every installed copy reads .../releases/latest/download/latest.json, so publishing a new release with these
 two files is all it takes to push the update to everyone.
@@ -56,9 +57,14 @@ manifest = {
     "sha256": sha,
     "notes": english or f"Eazy Invoice {version}",
 }
+web = os.path.join(root, "dist", "eazy-invoice-web.zip")
+if os.path.isfile(web):  # copies of the web version update from this
+    shutil.copy2(web, out)
+    manifest["web"] = {"url": f"https://github.com/{repo}/releases/download/v{version}/eazy-invoice-web.zip",
+                       "sha256": hashlib.sha256(open(web, "rb").read()).hexdigest()}
 if i18n:
     manifest["notes_i18n"] = i18n
 with open(os.path.join(out, "latest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False, indent=2)
 print(json.dumps(manifest, indent=2, ensure_ascii=False))
-print(f"\nNext: create a GitHub release with tag v{version} and upload both files from {out}")
+print(f"\nNext: create a GitHub release with tag v{version} and upload all files from {out}")

@@ -1,0 +1,331 @@
+"""Check the web version against the desktop app.
+
+Starts eazy_invoice.py and the built web version (php -S), sends both the same requests and compares every answer:
+totals, numbering, statuses, reports, messages in three languages, previews, CSV files and backups.
+
+Usage:  python build-tools/build_web.py && python build-tools/test_web.py
+MySQL:  set EAZY_TEST_MYSQL=host|database|user|password to run the same checks on MySQL / MariaDB too (uses a random table prefix).
+"""
+import csv
+import http.cookiejar
+import io
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+tmp = tempfile.mkdtemp(prefix="ez-test-")
+procs, failures, checks = [], [], 0
+PASSWORD = "correct horse"
+LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Client:
+    def __init__(self, name, base, web):
+        self.name, self.base, self.web = name, base, web
+        self.jar = http.cookiejar.CookieJar()
+        self.open = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(self.jar)).open
+
+    def raw(self, method, path, data=None, headers=None):
+        h = {"X-Eazy": "1", "Content-Type": "application/json", **(headers or {})}
+        url = self.base + path
+        if self.web:
+            url = self.base + "/?r=" + path.replace("?", "&", 1)
+            if method in ("PUT", "DELETE"):
+                h["X-Eazy-Method"], method = method, "POST"
+        if data is None and method == "POST":
+            data = b""
+        try:
+            with self.open(urllib.request.Request(url, data=data, headers=h, method=method), timeout=60) as r:
+                return r.status, r.read(), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, e.read(), e.headers
+
+    def __call__(self, method, path, body=None):
+        code, data, _ = self.raw(method, path, None if body is None else json.dumps(body).encode())
+        try:
+            return code, json.loads(data)
+        except ValueError:
+            return code, data.decode("utf-8", "replace")[:3000]
+
+
+def ok(cond, what):
+    global checks
+    checks += 1
+    if not cond:
+        failures.append(what)
+        print("  FAIL", what)
+
+
+def clean(x):
+    """Leave out what is meant to differ (times, passwords, texts about the place of storage)."""
+    if isinstance(x, dict):
+        return {k: clean(v) for k, v in x.items() if k not in ("created_at", "updated_at", "sent_at", "can_self_update", "db_path", "has_password", "storage")}
+    if isinstance(x, list):
+        return [clean(v) for v in x]
+    return round(x, 9) if isinstance(x, float) else x
+
+
+def diff(a, b, path=""):
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b)):
+            if k not in a or k not in b:
+                return f"{path}.{k} only in {'desktop' if k in a else 'web'}"
+            if d := diff(a[k], b[k], f"{path}.{k}"):
+                return d
+        return ""
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return f"{path} has {len(a)} / {len(b)} entries"
+        return next((d for i, (x, y) in enumerate(zip(a, b)) if (d := diff(x, y, f"{path}[{i}]"))), "")
+    return "" if a == b else f"{path}: {str(a)[:300]!r} != {str(b)[:300]!r}"
+
+
+def start(cmd, port, cwd=None):
+    log = open(os.path.join(tmp, f"{port}.log"), "wb")
+    procs.append(subprocess.Popen(cmd, stdout=log, stderr=log, cwd=cwd))
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 0.3).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    sys.exit(f"{cmd[0]} did not start")
+
+
+def start_desktop():
+    port = free_port()
+    start([sys.executable, os.path.join(root, "eazy_invoice.py"), "--no-browser", "--port", str(port), "--data-dir", os.path.join(tmp, f"desk{port}")], port)
+    return Client("desktop", f"http://127.0.0.1:{port}", False)
+
+
+def start_web(name, mysql=None):
+    """Install in a subfolder, like a normal upload, through the real set-up page."""
+    port = free_port()
+    top = os.path.join(tmp, name)
+    shutil.copytree(os.path.join(root, "dist", "web", "eazy-invoice"), os.path.join(top, "invoice"))
+    start(["php", "-S", f"127.0.0.1:{port}", "-t", top], port)
+    c = Client(name, f"http://127.0.0.1:{port}/invoice", True)
+    c.dir = os.path.join(top, "invoice")
+    form = {"password": "short", "lang": "en", "tz": os.environ.get("TZ") or "UTC", "driver": "sqlite"}
+    if mysql:
+        form.update(zip(("host", "name", "user", "pass"), mysql), driver="mysql", prefix=f"t{random.randrange(10**6)}_")
+    post = lambda f: c.raw("POST", "", urllib.parse.urlencode(f).encode(), {"Content-Type": "application/x-www-form-urlencoded"})
+    c.web = False
+    ok(b"at least 8" in post(form)[1] and not os.path.exists(c.dir + "/data/config.php"), f"{name}: short password refused")
+    code, page, _ = post({**form, "password": PASSWORD})
+    c.web = True
+    ok(code == 200 and b"EZ_WEB=1" in page, f"{name}: set-up page")
+    return c
+
+
+def compare(both, method, path, body=None):
+    res = [c(method, path, body) for c in both]
+    a, b = (([code, clean(x)]) for code, x in res)
+    d = diff(a, b)
+    ok(not d, f"{both[1].name}: {method} {path} {d}")
+    return res[1][1]
+
+
+def scenario(desk, web):
+    rnd = random.Random(7)
+    both = (desk, web)
+    go = lambda *a: compare(both, *a)
+    go("POST", "/api/onboard", {"company_name": " "})
+    go("POST", "/api/onboard", {"company_name": "Kedai Maju & Söhne", "company_address": "12, Jalan 1\n50000 KL", "company_phone": "012-345 6789",
+                                "company_email": "hi@example.com", "logo": LOGO, "payment_info": "Maybank 1234", "doc_style": "bold"})
+    go("POST", "/api/onboard", {"company_name": "Again"})
+    for i, n in enumerate(("Ali bin Abu", "陈大文", "beta <b>Sdn Bhd</b>", "Zed'; DROP TABLE x;--")):
+        go("POST", "/api/customers", {"name": n, "company": n if i % 2 else "Co", "phone": "012-1", "email": f"c{i}@example.com", "address": "a\nb", "tax_id": "C1", "id_type": "BRN"})
+    go("POST", "/api/customers", {"name": ""})
+    go("PUT", "/api/customers/1", {"name": "Ali", "id_no": "123"})
+    go("POST", "/api/products", {"name": "Item", "price": 1050.4, "unit": "pcs", "class_code": "00312345678"})
+    go("PUT", "/api/products/1", {"name": "Item 2", "price": -5})
+    go("GET", "/api/products")
+
+    def doc(n, **kw):
+        day = lambda a, b: time.strftime("%Y-%m-%d", time.localtime(time.time() + 86400 * rnd.randint(a, b)))
+        items = [{"description": rnd.choice(["Tea", "tea", "清洁服务", "Cleaning"]), "details": rnd.choice(["", "two\nlines"]), "qty": rnd.choice([1, 2.5, 0.333, 3, 1.005, 12.3456789]),
+                  "unit_price": rnd.randint(1, 99999)} for _ in range(rnd.randint(1, 5))]
+        return {"number": n, "customer_id": rnd.randint(1, 4), "issue_date": day(-70, 0), "due_date": day(-40, 20), "valid_until": day(-5, 20), "items": items,
+                "discount_type": rnd.choice(["percent", "fixed"]), "discount_value": rnd.choice([0, 5, 12.5, 33.33, 250]), "tax_label": "SST", "tax_rate": rnd.choice([0, 6, 8, 7.25]),
+                "notes": "Thanks", "terms": rnd.choice(["", "30 days"]), "status": rnd.choice(["draft", "sent"]), **kw}
+
+    for i in range(1, 26):
+        go("GET", "/api/next-number")
+        go("POST", "/api/invoices", doc(f"INV-{i:04}"))
+    go("POST", "/api/invoices", doc("INV-0001"))
+    go("POST", "/api/invoices", doc("INV-0100", payment_info="Cash only"))
+    go("GET", "/api/next-number")
+    for bad in ({"number": ""}, {"customer_id": 99}, {"items": []}, {"items": [{"description": "", "unit_price": 5}]}, {"issue_date": "2026-02-31"}):
+        go("POST", "/api/invoices", {**doc("X1"), **bad})
+    go("PUT", "/api/invoices/3", doc("INV-0003", status="sent"))
+    go("PUT", "/api/invoices/999", doc("INV-0999"))
+    for i in range(1, 9):
+        go("POST", "/api/quotes", doc(f"QT-{i:04}"))
+    go("PUT", "/api/quotes/2", doc("QT-0002", status="sent"))
+    for i, st in ((3, "accepted"), (4, "declined"), (5, "draft"), (6, "bad")):
+        go("POST", f"/api/quotes/{i}/status", {"status": st})
+    go("POST", "/api/quotes/1/convert")
+    go("POST", "/api/quotes/1/convert")
+    go("POST", "/api/quotes/1/duplicate")
+    go("POST", "/api/quotes/7/shared")
+    go("GET", "/api/next-number?kind=quote")
+    for i in range(1, 27):
+        for _ in range(rnd.randint(0, 2)):
+            go("POST", f"/api/invoices/{i}/payments", {"amount": rnd.choice([100, 5000, 10**7]), "date": time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * rnd.randint(0, 60))),
+                                                       "method": rnd.choice(["Cash", "DuitNow", ""]), "note": "ref"})
+    go("POST", "/api/invoices/1/payments", {"amount": 0})
+    go("DELETE", "/api/payments/2")
+    go("DELETE", "/api/payments/2")
+    go("POST", "/api/invoices/5/status", {"status": "void"})
+    go("POST", "/api/invoices/5/payments", {"amount": 5})
+    go("POST", "/api/invoices/6/duplicate")
+    go("POST", "/api/invoices/8/shared")
+    go("DELETE", "/api/invoices/9")
+    go("DELETE", "/api/customers/1")
+    for p in ("dashboard", "customers", "invoices", "invoices?customer=2", "quotes", "quotes?customer=2", "invoices/9", "reports?from=2026-01-01&to=2026-12-31",
+              "reports?from=x", "nothing", "companies"):
+        if p != "companies":
+            go("GET", "/api/" + p)
+    d30, d5 = (time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400 * n)) for n in (45, 3))
+    go("GET", f"/api/reports?from={d30}&to={d5}")
+    go("PUT", "/api/settings", {"einvoice_enabled": "1", "company_msic": "47711", "nonsense": "1", "password_hash": "x"})
+    go("POST", "/api/guide", {"dismissed": True})
+    pays = [p["id"] for i in range(1, 27) for p in (web("GET", f"/api/invoices/{i}")[1].get("payments") or [])]
+    ok(len(pays) > 5, "some payments")
+    for lang in ("en", "ms", "zh"):
+        go("PUT", "/api/settings", {"doc_lang": lang})
+        for i in range(1, 28):
+            go("GET", f"/api/invoices/{i}")
+            go("GET", f"/api/invoices/{i}/share")
+            go("GET", f"/api/invoices/{i}/share?remind=1")
+            go("GET", f"/doc/invoice/{i}")
+        for i in range(1, 10):
+            go("GET", f"/api/quotes/{i}")
+            go("GET", f"/api/quotes/{i}/share?remind=1")
+            go("GET", f"/doc/quote/{i}")
+        for i in range(1, 5):
+            go("GET", f"/api/customers/{i}/statement/share")
+        for i in pays[:6]:
+            go("GET", f"/api/payments/{i}/share")
+        for path in ("/api/invoices/2/pdf", "/api/invoices/2/do", f"/api/payments/{pays[0]}/receipt", "/api/quotes/2/pdf", "/api/customers/2/statement"):
+            code, data, h = web.raw("GET", path)
+            dcode, _, dh = desk.raw("GET", path)
+            name = lambda x: (re.search(r"filename\*=UTF-8''([^;]+)", x.get("Content-Disposition", "")) or [None, x.get("Content-Disposition")])[1]
+            ok(code == dcode and (code != 200 or data[:5] == b"%PDF-" and b"%%EOF" in data[-10:]), f"{web.name}: {path} {code}/{dcode} {data[:200] if code != 200 else ''}")
+            ok(code != 200 or name(h) == name(dh), f"{web.name}: file name {name(h)} / {name(dh)}")
+    for k in ("invoices", "items", "payments", "customers"):
+        num = lambda v: float(v) if re.fullmatch(r"-?\d+(\.\d+)?", v) else v
+        a, b = ([[num(v) for v in r] for r in csv.reader(io.StringIO(c.raw("GET", f"/api/export/{k}")[1].decode("utf-8-sig")))] for c in both)
+        ok(not (d := diff(a, b)), f"{web.name}: export {k}{d}")
+    s = web("GET", "/api/settings")[1]
+    ok(not any(k in s for k in ("password_hash", "smtp_pass", "password_salt")), "no secrets in settings")
+    d = diff(clean(desk("GET", "/api/settings")[1]), clean(s))
+    ok(not d, f"{web.name}: settings {d}")
+
+    # a backup made by one version restores in the other
+    snap = lambda c: [clean(c("GET", p)[1]) for p in ("/api/invoices", "/api/customers", "/api/quotes", "/api/dashboard", "/api/invoices/2")]
+    before = snap(web)
+    code, backup, _ = web.raw("GET", "/api/backup")
+    ok(code == 200 and backup[:15] == b"SQLite format 3", f"{web.name}: backup {code} {backup[:200] if code != 200 else ''}")
+    _, desk_backup, _ = desk.raw("GET", "/api/backup")
+    for c, data in ((desk, backup), (web, desk_backup), (web, backup)):
+        c("DELETE", "/api/invoices/2")
+        code, out, _ = c.raw("POST", "/api/restore", data)
+        ok(code == 200, f"{web.name}: restore into {c.name}: {out[:300]}")
+        ok(not (d := diff(before, snap(c))), f"{web.name}: after restore into {c.name}: {d}")
+    ok(web.raw("POST", "/api/restore", b"not a database")[0] == 400, "a wrong backup file is refused")
+    go("GET", "/api/next-number")
+
+    # companies
+    first = web("GET", "/api/companies")[1]["active"]
+    second = web("POST", "/api/companies")[1]["id"]
+    ok(web("GET", "/api/invoices")[1] == [], f"{web.name}: a new company is empty")
+    web("POST", "/api/onboard", {"company_name": "Second"})
+    web("POST", "/api/companies/switch", {"id": first})
+    ok(len(web("GET", "/api/invoices")[1]) == len(before[0]), f"{web.name}: switching back")
+    ok(web("POST", f"/api/companies/{first}/delete", {"name": "wrong"})[0] == 400, "delete needs the name")
+    code, r = web("POST", f"/api/companies/{first}/delete", {"name": "Kedai Maju & Söhne"})
+    ok(code == 200 and r["active"] == second, f"{web.name}: delete company {r}")
+    web("POST", "/api/companies")
+    found = web("GET", "/api/found-data")[1]["found"]
+    ok(len(found) == 1 and found[0]["invoices"] == len(before[0]), f"{web.name}: deleted company is kept {found}")
+    code, r = web("POST", "/api/found-data/import", {"folder": found[0]["folder"]})
+    ok(code == 200 and not (d := diff(before, snap(web))), f"{web.name}: bring a company back {r}")
+    code, r = web("POST", "/api/reset", {"confirm": "RESET"})
+    ok(code == 200 and web("GET", "/api/status")[1]["onboarded"] is False and len(web("GET", "/api/found-data")[1]["found"]) == 2, f"{web.name}: reset {r}")
+
+
+def security(web):
+    anon = Client("anon", web.base, True)
+    for p in ("/api/dashboard", "/api/settings", "/api/backup", "/doc/invoice/1", "/api/companies", "/api/ping"):
+        ok(anon.raw("GET", p)[0] == 401, f"{p} needs a login")
+    st = anon("GET", "/api/status")[1]
+    ok(set(st) == {"onboarded", "locked", "lang", "accent", "can_reset"} and st["locked"], f"status without login {st}")
+    ok(web.raw("POST", "/api/guide", b"{}", {"X-Eazy": ""})[0] == 403, "writes need the X-Eazy header")
+    ok(anon.raw("POST", "/api/password-reset", b'{"password":"newpassword"}')[0] == 403, "no reset without the file")
+    anon.web = False
+    ok(b"EZ_WEB=1" in anon.raw("GET", "/?lang=zh")[1] and b"EZ_WEB=1" in anon.raw("POST", "/", b"password=another1&driver=sqlite", {"Content-Type": "application/x-www-form-urlencoded"})[1],
+       "set-up runs only once")
+    for f in ("data/config.php", "app/data.php", "app/main.php", "app/setup.php", "app/setup-page.php", "app/api.php"):
+        ok(anon.raw("GET", "/" + f)[1] == b"", f"{f} shows nothing")
+    anon.web = True
+    ok(anon("POST", "/api/login", {"password": PASSWORD})[0] == 200 and anon.raw("GET", "/api/ping")[0] == 200, "login")
+    ok(web("POST", "/api/password", {"current": "x", "new": "another password"})[0] == 400, "changing needs the current password")
+    ok(web("POST", "/api/password", {"current": PASSWORD, "new": "short"})[0] == 400, "short new password")
+    ok(web("POST", "/api/password", {"current": PASSWORD, "new": "another password"})[0] == 200 and web.raw("GET", "/api/ping")[0] == 200, "change password")
+    ok(anon.raw("GET", "/api/ping")[0] == 401, "other browsers are logged out")
+    reset = os.path.join(web.dir, "data", "reset-password.txt")
+    open(reset, "w").close()
+    ok(anon("GET", "/api/status")[1]["can_reset"] and anon("POST", "/api/password-reset", {"password": "third password"})[0] == 200 and not os.path.exists(reset), "forgotten password")
+    ok(web.raw("GET", "/api/ping")[0] == 401, "reset logs the others out")
+    anon("POST", "/api/logout")
+    ok(anon.raw("GET", "/api/ping")[0] == 401, "log out")
+    codes = [anon("POST", "/api/login", {"password": "no"})[0] for _ in range(12)]
+    ok(codes[:10] == [401] * 10 and codes[10:] == [429] * 2, f"login limit {codes}")
+    ok(anon("POST", "/api/login", {"password": "third password"})[0] == 429, "limit also stops the right password")
+
+
+def main():
+    targets = [("sqlite", None)]
+    if os.environ.get("EAZY_TEST_MYSQL"):
+        targets.append(("mysql", os.environ["EAZY_TEST_MYSQL"].split("|")))
+    if len(sys.argv) > 1:
+        targets = [t for t in targets if t[0] == sys.argv[1]]
+    try:
+        for name, mysql in targets:
+            t = time.time()
+            desk, web = start_desktop(), start_web(name, mysql)
+            scenario(desk, web)
+            security(web)
+            log = open(os.path.join(tmp, web.base.split(":")[2].split("/")[0] + ".log"), "rb").read().decode("utf-8", "replace")
+            noise = [x for x in log.splitlines() if re.search(r"PHP |Eazy Invoice|Warning|Deprecated|Notice", x) and "Development Server" not in x]
+            ok(not noise, f"{name}: PHP messages {noise[:4]}")
+            print(f"{name}: {time.time() - t:.0f}s")
+    finally:
+        for p in procs:
+            p.kill()
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"{checks} checks, {len(failures)} failed")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

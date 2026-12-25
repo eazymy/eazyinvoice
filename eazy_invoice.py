@@ -4130,6 +4130,13 @@ const $=(s,r=document)=>r.querySelector(s);
 const $$=(s,r=document)=>[...r.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let S={};
+// The same page runs in the web version (web/): there the server is a PHP script reached as ?r=/api/…, and it sets EZ_WEB.
+const WEB=!!window.EZ_WEB;
+const U=p=>WEB?'?r='+p.replace('?','&'):p;
+async function openUrl(url){  // the desktop app asks Windows to open it; in the web version the browser does
+  if(!WEB)return api('POST','/api/open-url',{url});
+  if(url.startsWith('mailto:'))location.href=url;else window.open(url,'_blank','noopener');
+}
 
 /* ------------------------------------------------------------------ languages */
 // Screens are written in English. For Bahasa Melayu and 中文 every text that appears on screen is looked up in
@@ -4160,8 +4167,8 @@ function setLang(l){LANG=['ms','zh'].includes(l)?l:'en';document.documentElement
 class Locked extends Error{}
 async function api(method,url,body){
   let r;
-  try{ r=await fetch(url,{method,headers:{'Content-Type':'application/json','X-Eazy':'1'},body:body!==undefined?JSON.stringify(body):undefined}); }
-  catch(e){ showStopped(); throw new Error('Eazy Invoice is not running.'); }
+  try{ r=await fetch(U(url),{method:WEB&&method!=='GET'?'POST':method,headers:{'Content-Type':'application/json','X-Eazy':'1',...(WEB?{'X-Eazy-Method':method}:{})},body:body!==undefined?JSON.stringify(body):undefined}); }
+  catch(e){ if(WEB)throw new Error('Cannot reach the server. Check your internet connection and try again.');showStopped(); throw new Error('Eazy Invoice is not running.'); }
   const isJson=(r.headers.get('content-type')||'').includes('json');
   const d=isJson?await r.json():null;
   if(r.status===401 && url!=='/api/login'){ renderLock(); throw new Locked('Locked'); }
@@ -4243,16 +4250,19 @@ function showStopped(){
   <div class="m-foot"><button class="btn primary" onclick="location.reload()">Reload</button></div></div>`;
   document.body.appendChild(el);
 }
-setInterval(()=>fetch('/api/ping').catch(()=>showStopped()),30000);
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)fetch('/api/ping').catch(()=>showStopped())});
-fetch('/api/ping').catch(()=>{});
+if(!WEB){
+  setInterval(()=>fetch('/api/ping').catch(()=>showStopped()),30000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)fetch('/api/ping').catch(()=>showStopped())});
+  fetch('/api/ping').catch(()=>{});
+}
 
 /* ------------------------------------------------------------------ boot / shell */
 async function boot(){
   try{
-    const st=await fetch('/api/status').then(r=>r.json());
+    const st=await fetch(U('/api/status')).then(r=>r.json());
     applyAccent(st.accent);
-    if(st.onboarded)setLang(st.lang);
+    if(st.onboarded||WEB)setLang(st.lang);
+    if(WEB&&st.locked)return renderLogin(st);
     if(!st.onboarded) return renderOnboarding(st);
     if(st.locked) return renderLock(st);
     S=await api('GET','/api/settings');applyAccent();
@@ -4274,8 +4284,8 @@ function renderShell(){
         <div style="min-width:0;flex:1"><div class="nm" data-raw>${esc(S.company_name||'My business')}</div><div class="sub">${esc(S.currency)} · ${esc(S.currency_symbol)}</div></div>${ic('updown',15)}</button>
         <div class="menu co-menu" id="coMenu"></div></div>
       <div class="side-actions">
-        ${S.has_password?`<button class="btn sm ghost" id="lockBtn" title="Lock">${ic('lock',15)} Lock</button>`:''}
-        <button class="btn sm ghost" id="quitBtn" title="Quit">${ic('power',15)} Quit</button>
+        ${S.has_password&&!WEB?`<button class="btn sm ghost" id="lockBtn" title="Lock">${ic('lock',15)} Lock</button>`:''}
+        <button class="btn sm ghost" id="quitBtn" title="${WEB?'Log out':'Quit'}">${ic('power',15)} ${WEB?'Log out':'Quit'}</button>
       </div>
       <button class="ver-link" id="fbBtn" title="Report a problem or suggest an idea">${ic('chat',13)}<span>Feedback</span></button>
       <button class="ver-link" id="verBtn">${ic('refresh',13)}<span>v${esc(S.version)} · Check for updates</span></button>
@@ -4288,6 +4298,7 @@ function renderShell(){
   $('#fbBtn').onclick=feedbackModal;
   const lb=$('#lockBtn');if(lb)lb.onclick=async()=>{await api('POST','/api/logout');renderLock()};
   $('#quitBtn').onclick=async()=>{
+    if(WEB)return logOut();
     if(!await confirmBox('Quit Eazy Invoice?','The app will stop running. Your data is already saved. Open Eazy Invoice again whenever you need it.','Quit',false))return;
     stoppedShown=true;let r={};try{r=await api('POST','/api/shutdown')}catch(e){}
     if(r.native)return;  // the native window closes by itself
@@ -4396,7 +4407,7 @@ async function route(){
 window.addEventListener('hashchange',route);
 document.addEventListener('click',()=>$$('.menu.open').forEach(m=>m.classList.remove('open')));
 document.addEventListener('click',async e=>{const a=e.target.closest('.made-by');if(!a)return;e.preventDefault();
-  try{await api('POST','/api/open-url',{url:'mailto:support@eazy.my?subject='+encodeURIComponent('Eazy Invoice')});toast('Your e-mail app is opening…')}catch(err){fail(err)}});
+  try{await openUrl('mailto:support@eazy.my?subject='+encodeURIComponent('Eazy Invoice'));toast('Your e-mail app is opening…')}catch(err){fail(err)}});
 
 /* ------------------------------------------------------------------ dashboard */
 async function pgDashboard(){
@@ -4640,7 +4651,7 @@ async function pgView(id,qs){
       ${inv.status!=='void'?`<button data-act="void">${ic('ban',16)} Mark as void</button>`:`<button data-act="sent">${ic('undo',16)} Restore invoice</button>`}
       <hr><button data-act="del" class="danger">${ic('trash',16)} Delete invoice</button></div></div>`,
   `<div class="view">
-    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/invoice/${id}?v=${Date.now()}"></iframe></div></div></div>
+    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="${U(`/doc/invoice/${id}?v=${Date.now()}`)}"></iframe></div></div></div>
     <div style="display:flex;flex-direction:column;gap:16px">
       ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by e-mail — it's marked as sent automatically.</span></div></div>`:''}
       <div class="card"><div class="card-b">
@@ -4676,7 +4687,7 @@ async function pgView(id,qs){
   $('#printBtn').onclick=()=>{
     // The print dialog's "Save as PDF" names the file after the window title, so use the invoice number while printing.
     const oldTitle=document.title;document.title=pdfName(inv.number).slice(0,-4);
-    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open('/doc/invoice/'+id)}
+    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open(U('/doc/invoice/'+id))}
     finally{setTimeout(()=>{document.title=oldTitle},1000)}
   };
   $('#pdfBtn').onclick=e=>savePdf(`/api/invoices/${id}/pdf`,pdfName(inv.number),e.currentTarget);
@@ -4737,7 +4748,7 @@ async function nativeSave(name,blob,desc,ext){
 async function savePdf(url,fname,btn){
   const old=btn&&btn.innerHTML;if(btn){btn.disabled=true;btn.innerHTML='<span class="spin"></span>'+(btn.classList.contains('icon-btn')?'':' Creating PDF…')}
   try{
-    const r=await fetch(url);
+    const r=await fetch(U(url));
     if(!r.ok){const d=await r.json().catch(()=>({}));throw new Error(d.error||'Could not create the PDF.')}
     const cd=r.headers.get('content-disposition')||'';const m=cd.match(/filename\*=UTF-8''([^;]+)/);if(m)fname=decodeURIComponent(m[1]);
     const blob=await r.blob();
@@ -4773,7 +4784,7 @@ async function sendModal({title,share,pdf,email,after}){
     catch(err){fail(err)}finally{b.disabled=false;b.innerHTML=o}};
   const sm=$('#sMail',el);if(sm)sm.onclick=async()=>{
     const u=`mailto:${encodeURIComponent($('[name=em_to]',el).value.trim())}?subject=${encodeURIComponent($('[name=em_sub]',el).value)}&body=${encodeURIComponent($('[name=em_body]',el).value)}`;
-    try{await api('POST','/api/open-url',{url:u});toast('Your e-mail app is opening…');done()}catch(e){fail(e)}};
+    try{await openUrl(u);toast('Your e-mail app is opening…');done()}catch(e){fail(e)}};
   const ss=$('#sSet',el);if(ss)ss.onclick=()=>{el.remove();setTimeout(()=>{const t=document.getElementById('mail');t&&t.scrollIntoView()},400)};
   // closing the dialog after an action refreshes the page (e.g. draft → sent)
   $$('[data-x],[data-ok]',el).forEach(b=>b.addEventListener('click',()=>{if(acted&&after)route()}));
@@ -4826,7 +4837,7 @@ async function pgQuoteView(id){
       <button data-act="dup">${ic('copy',16)} Duplicate</button>
       <hr><button data-act="del" class="danger">${ic('trash',16)} Delete quotation</button></div></div>`,
   `<div class="view">
-    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="/doc/quote/${id}?v=${Date.now()}"></iframe></div></div></div>
+    <div class="sheet-wrap" id="sheetWrap"><div class="sheet-scale" id="sheetScale"><div class="sheet"><iframe id="docFrame" src="${U(`/doc/quote/${id}?v=${Date.now()}`)}"></iframe></div></div></div>
     <div style="display:flex;flex-direction:column;gap:16px">
       ${st==='draft'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Ready to send?</b><span>Send it by e-mail — it's marked as sent automatically.</span></div></div>`
         :!conv&&st!=='declined'?`<div class="card nudge"><div class="card-b"><b>${ic('spark',15)} Customer said yes?</b><span>Click Convert to invoice. The items and prices are copied into a new draft invoice.</span></div></div>`:''}
@@ -4850,7 +4861,7 @@ async function pgQuoteView(id){
   const ro=new ResizeObserver(fit);ro.observe(wrap);frame.onload=fit;
   $('#printBtn').onclick=()=>{
     const oldTitle=document.title;document.title=pdfName(qt.number).slice(0,-4);
-    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open('/doc/quote/'+id)}
+    try{frame.contentWindow.focus();frame.contentWindow.print()}catch(e){window.open(U('/doc/quote/'+id))}
     finally{setTimeout(()=>{document.title=oldTitle},1000)}
   };
   $('#pdfBtn').onclick=e=>savePdf(`/api/quotes/${id}/pdf`,pdfName(qt.number),e.currentTarget);
@@ -4894,7 +4905,7 @@ async function feedbackModal(){
     const text=`${msg}\n\n— ${info}`,k=b.dataset.fb;
     const url=k==='em'?`mailto:${f.email}?subject=${encodeURIComponent('Eazy Invoice feedback')}&body=${encodeURIComponent(text)}`
       :`${f.github}?title=${encodeURIComponent(msg.split('\n')[0].slice(0,80))}&body=${encodeURIComponent(msg+'\n\n---\n'+info)}`;
-    try{await api('POST','/api/open-url',{url});toast('Opening… thank you for your feedback!');el.remove()}catch(e){fail(e)}
+    try{await openUrl(url);toast('Opening… thank you for your feedback!');el.remove()}catch(e){fail(e)}
   });
 }
 
@@ -5167,14 +5178,15 @@ async function pgSettings(){
    <div></div><div>
    <div class="card set-sec" id="cos"><div class="card-h"><div><h3>Companies</h3><div class="desc">Each company has its own invoices, customers, numbering and settings. Switch from the bottom-left corner.</div></div>
      <button class="btn sm" id="coAdd">${ic('plus',14)} Add a company</button></div><div class="card-b"><div id="coList"><span class="spin"></span></div></div></div>
-   <div class="card set-sec" id="sec"><div class="card-h"><div><h3>Security</h3><div class="desc">${S.has_password?'A password is required each time you open Eazy Invoice.':'No password — anyone using this computer can open Eazy Invoice.'}</div></div>${S.has_password?'<span class="chip s-paid">Protected</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
-     <div style="display:flex;gap:8px;flex-wrap:wrap">${S.has_password?`<button class="btn" id="pwChange">${ic('lock',15)} Change password</button><button class="btn danger" id="pwRemove">Remove password</button>`:`<button class="btn" id="pwSet">${ic('shield',15)} Set a password</button>`}</div>
+   <div class="card set-sec" id="sec"><div class="card-h"><div><h3>Security</h3><div class="desc">${WEB?'You log in with this password. Use one that is hard to guess, because this page is on the internet.':S.has_password?'A password is required each time you open Eazy Invoice.':'No password — anyone using this computer can open Eazy Invoice.'}</div></div>${S.has_password?'<span class="chip s-paid">Protected</span>':'<span class="chip s-draft">Off</span>'}</div><div class="card-b">
+     <div style="display:flex;gap:8px;flex-wrap:wrap">${S.has_password?`<button class="btn" id="pwChange">${ic('lock',15)} Change password</button>${WEB?`<button class="btn" id="setLogout">${ic('power',15)} Log out</button>`:'<button class="btn danger" id="pwRemove">Remove password</button>'}`:`<button class="btn" id="pwSet">${ic('shield',15)} Set a password</button>`}</div>
    </div></div>
-   <div class="card set-sec" id="data"><div class="card-h"><div><h3>Data &amp; export</h3><div class="desc">Everything is stored on this computer in one SQLite file.</div></div></div><div class="card-b">
-     <div class="f"><label>Data file</label><input class="in" readonly value="${esc(S.db_path)}" onclick="this.select()">
-       <div class="hint">Kept in this folder no matter where the app is, so you can move or replace the app safely. A copy is also saved automatically every day (last 14 days) in the <b>backups</b> folder.</div></div>
+   <div class="card set-sec" id="data"><div class="card-h"><div><h3>Data &amp; export</h3><div class="desc">${WEB?'Everything is stored on your own web hosting. Download a backup now and then and keep it on your computer.':'Everything is stored on this computer in one SQLite file.'}</div></div></div><div class="card-b">
+     ${WEB?'':`<div class="f"><label>Data file</label><input class="in" readonly value="${esc(S.db_path)}" onclick="this.select()">
+       <div class="hint">Kept in this folder no matter where the app is, so you can move or replace the app safely. A copy is also saved automatically every day (last 14 days) in the <b>backups</b> folder.</div></div>`}
      <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" id="bkBtn">${ic('db',15)} Download backup</button>
-       <button class="btn" id="restoreBtn">${ic('undo',15)} Restore from backup…</button><button class="btn ghost" id="openDir">Open data folder</button></div>
+       <button class="btn" id="restoreBtn">${ic('undo',15)} Restore from backup…</button>${WEB?'':'<button class="btn ghost" id="openDir">Open data folder</button>'}</div>
+     ${WEB?`<div class="muted" style="font-size:12px;margin-top:10px">Stored in ${esc(S.storage)}. A backup is also saved on the server every day you use it (last 14 days). Backup files work in the Windows app too.</div>`:''}
      <div class="adv-t" style="margin-top:6px">Export to Excel (CSV)</div>
      <div style="display:flex;gap:8px;flex-wrap:wrap">${[['invoices','Invoices'],['items','Invoice lines'],['payments','Payments & receipts'],['customers','Customers']].map(x=>`<button class="btn sm" data-exp="${x[0]}">${ic('sheet',14)} ${x[1]}</button>`).join('')}</div>
    </div></div>
@@ -5215,20 +5227,21 @@ async function pgSettings(){
   $$('[data-exp]').forEach(b=>b.onclick=()=>exportCsv(b.dataset.exp));
   const pwModal=(mode)=>modal({title:mode==='set'?'Set a password':mode==='change'?'Change password':'Remove password',ok:mode==='remove'?'Remove password':'Save password',danger:mode==='remove',body:`
      ${mode!=='set'?field('Current password','current','',{type:'password'}):'<p>You will need this password every time you open Eazy Invoice. There is no way to recover it, so keep it somewhere safe.</p>'}
-     ${mode!=='remove'?field('New password','new','',{type:'password',hint:'At least 4 characters'})+field('Confirm new password','new2','',{type:'password'}):''}`,
+     ${mode!=='remove'?field('New password','new','',{type:'password',hint:WEB?'At least 8 characters':'At least 4 characters'})+field('Confirm new password','new2','',{type:'password'}):''}`,
      onOk:async el=>{const f=formData(el);if(mode!=='remove'&&f.new!==f.new2)throw new Error('The passwords do not match.');
        await api('POST','/api/password',{current:f.current||'',new:mode==='remove'?'':f.new});toast(mode==='remove'?'Password removed':'Password saved');S=await api('GET','/api/settings');renderShell();route()}});
+  const so=$('#setLogout');if(so)so.onclick=logOut;
   [['#pwSet','set'],['#pwChange','change'],['#pwRemove','remove']].forEach(([s,m])=>{const b=$(s);if(b)b.onclick=()=>pwModal(m)});
   $('#restoreBtn').onclick=()=>restoreBackup(true);
   $('#bkBtn').onclick=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');
     saveAs(`eazy-invoice-backup-${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.db`,'application/octet-stream','.db','Eazy Invoice backup',
-      async()=>{const r=await fetch('/api/backup');if(!r.ok)throw new Error('Could not create the backup.');return r.blob()}).catch(fail)};
-  $('#openDir').onclick=()=>api('POST','/api/open-data-folder').catch(fail);
+      async()=>{const r=await fetch(U('/api/backup'));if(!r.ok)throw new Error('Could not create the backup.');return r.blob()}).catch(fail)};
+  if(!WEB)$('#openDir').onclick=()=>api('POST','/api/open-data-folder').catch(fail);
 }
 // CSV export: ask where to save first (Windows "Save as"), then download.
 function exportCsv(kind){
   const name=`eazy-invoice-${kind}-${today().replace(/-/g,'')}.csv`;
-  return saveAs(name,'text/csv','.csv','CSV (opens in Excel)',async()=>{const r=await fetch('/api/export/'+kind);if(!r.ok)throw new Error('Export failed.');return r.blob()}).catch(fail);
+  return saveAs(name,'text/csv','.csv','CSV (opens in Excel)',async()=>{const r=await fetch(U('/api/export/'+kind));if(!r.ok)throw new Error('Export failed.');return r.blob()}).catch(fail);
 }
 
 /* ------------------------------------------------------------------ updates */
@@ -5255,10 +5268,10 @@ function showUpdBadge(){
 }
 function updateModal(u){
   modal({title:`Eazy Invoice ${u.latest} is available`,ok:u.can_install?`${ic('refresh',15)} Update now`:`${ic('download',15)} Download`,cancel:'Later',body:`
-    <p style="margin-top:0">You have version ${esc(u.current)}. ${u.can_install?'The update downloads, installs and restarts the app by itself — about a minute. Your data is backed up first and stays exactly as it is.':'Download the new version from GitHub and replace this copy. Your data stays where it is.'}</p>
+    <p style="margin-top:0">You have version ${esc(u.current)}. ${u.can_install?WEB?'The update downloads and installs by itself — about a minute. Your data is backed up first and stays exactly as it is.':'The update downloads, installs and restarts the app by itself — about a minute. Your data is backed up first and stays exactly as it is.':'Download the new version from GitHub and replace this copy. Your data stays where it is.'}</p>
     ${u.notes?`<div class="notes-box">${esc(u.notes)}</div>`:''}`,
     onOk:async()=>{
-      if(!u.can_install){await api('POST','/api/open-url',{url:u.releases_page});return}
+      if(!u.can_install){await openUrl(u.releases_page);return}
       const ov=document.createElement('div');ov.className='overlay';
       ov.innerHTML=`<div class="modal"><div class="m-body" style="text-align:center;padding:34px 26px"><span class="spin" style="width:28px;height:28px"></span>
         <h3 style="margin:16px 0 6px">Updating to ${esc(u.latest)}…</h3><p class="muted" id="updMsg" style="margin:0">Downloading. Please keep this window open.</p></div></div>`;
@@ -5267,7 +5280,7 @@ function updateModal(u){
       $('#updMsg').textContent='Installed. Restarting Eazy Invoice…';
       const t0=Date.now();
       const poll=async()=>{
-        try{const r=await fetch('/api/ping',{cache:'no-store'});const d=await r.json();if(d.version===u.latest){location.hash='#/dashboard';return location.reload()}}catch(e){}
+        try{const r=await fetch(U('/api/ping'),{cache:'no-store'});const d=await r.json();if(d.version===u.latest){location.hash='#/dashboard';return location.reload()}}catch(e){}
         if(Date.now()-t0>120000){$('#updMsg').innerHTML='The update is installed. Please open <b>Eazy Invoice</b> again.';return}
         setTimeout(poll,1500);
       };
@@ -5285,7 +5298,7 @@ function restoreBackup(hasData){
     if(!await confirmBox('Restore from backup?',msg,'Restore',hasData))return;
     const t=toast('Restoring…');
     try{
-      const r=await fetch('/api/restore',{method:'POST',headers:{'X-Eazy':'1','Content-Type':'application/octet-stream'},body:file});
+      const r=await fetch(U('/api/restore'),{method:'POST',headers:{'X-Eazy':'1','Content-Type':'application/octet-stream'},body:file});
       const d=await r.json().catch(()=>({}));
       if(!r.ok)throw new Error(d.error||'Could not restore that file.');
       t.remove();toast(`Restored ${d.company_name||'your data'}`);
@@ -5296,7 +5309,24 @@ function restoreBackup(hasData){
 }
 
 /* ------------------------------------------------------------------ lock screen */
+async function logOut(){try{await api('POST','/api/logout');location.reload()}catch(e){fail(e)}}
+function renderLogin(st){  // web version: one password for the whole site, nothing about the business is shown before it
+  const reset=!!(st&&st.can_reset);
+  $('#root').innerHTML=`<div class="lock"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>${reset?'Set a new password':'Welcome back'}</h2><p>${reset?'You can log in with it right away.':'Enter your password to continue.'}</p>
+    <form id="lf" style="display:flex;flex-direction:column;gap:12px"><input type="text" name="username" autocomplete="username" value="eazy-invoice" hidden>
+    <input class="in" type="password" id="pw" placeholder="${reset?'New password':'Password'}" autocomplete="${reset?'new-password':'current-password'}" style="height:46px;text-align:center;font-size:15px">
+    ${reset?'<div class="muted" style="font-size:12px">At least 8 characters</div>':''}
+    <button class="btn primary" style="height:46px">${ic('lock',16)} ${reset?'Save password':'Log in'}</button></form>
+    ${reset?'':`<button type="button" class="linkish" id="fgt" style="margin-top:16px">Forgot your password?</button>
+    <div class="muted" id="fgtBox" hidden style="margin-top:10px;font-size:13px;line-height:1.6;text-align:left">Open the file manager of your web hosting. In the <b>data</b> folder of Eazy Invoice, create an empty file named <b data-raw>reset-password.txt</b>, then reload this page. You can then set a new password. Your invoices are not touched.</div>`}
+    </div></div>`;
+  setTimeout(()=>{const p=$('#pw');p&&p.focus()},50);
+  const fg=$('#fgt');if(fg)fg.onclick=()=>{$('#fgtBox').hidden=!$('#fgtBox').hidden};
+  $('#lf').onsubmit=async e=>{e.preventDefault();const b=$('#lf button');b.disabled=true;
+    try{await api('POST',reset?'/api/password-reset':'/api/login',{password:$('#pw').value});boot()}catch(err){if(!(err instanceof Locked))toast(err.message,'err');const p=$('#pw');p&&p.select()}finally{b.disabled=false}};
+}
 function renderLock(st){
+  if(WEB)return renderLogin(st);
   $('#root').innerHTML=`<div class="lock"><div class="lock-card"><div class="logo-mark">${LOGO}</div><h2>Welcome back</h2><p>${esc((st&&st.company_name)||S.company_name||'Eazy Invoice')} is locked.</p>
     <form id="lf" style="display:flex;flex-direction:column;gap:12px"><input class="in" type="password" id="pw" placeholder="Password" autofocus style="height:46px;text-align:center;font-size:15px">
     <button class="btn primary" style="height:46px">${ic('lock',16)} Unlock</button></form>
@@ -5318,7 +5348,7 @@ function renderOnboarding(st){
   const adding=!!(st&&st.companies>1);  // a company added next to existing ones
   let found=[],shortcutDone=false;  // found = company data kept after a delete or a reset (can be brought back)
   api('GET','/api/found-data').then(d=>{found=d.found||[];if(found.length&&step===0)draw()}).catch(()=>{});
-  const foundBox=()=>found.length?`<div class="found"><div class="found-h">${ic('db',16)}<div><b>Earlier data found on this computer</b><span>Bring a company back with all its invoices and customers, or start fresh below.</span></div></div>
+  const foundBox=()=>found.length?`<div class="found"><div class="found-h">${ic('db',16)}<div><b>${WEB?'Earlier data found':'Earlier data found on this computer'}</b><span>Bring a company back with all its invoices and customers, or start fresh below.</span></div></div>
       ${found.map(f=>`<div class="found-r"><div class="co-n"><b data-raw>${esc(f.name)}</b><small>${f.invoices} invoices · ${f.customers} customers · kept ${esc(f.date)}${f.has_password?' · Password protected':''}</small></div>
         <button type="button" class="btn sm primary" data-found="${esc(f.folder)}">${ic('undo',14)} Bring back</button></div>`).join('')}</div>`:'';
   let step=0;
@@ -5353,13 +5383,13 @@ function renderOnboarding(st){
           <div><i>${ic('file',18)}</i><b>Create</b><span>Pick a customer, add what you sold.</span></div>
           <div><i>${ic('send',18)}</i><b>Send</b><span>By e-mail or as a PDF.</span></div>
           <div><i>${ic('wallet',18)}</i><b>Get paid</b><span>Record payments, send receipts.</span></div>
-          <div><i>${ic('shield',18)}</i><b>Private</b><span>Everything stays on this computer.</span></div>
+          <div><i>${ic('shield',18)}</i><b>Private</b><span>${WEB?'Everything stays on your own hosting.':'Everything stays on this computer.'}</span></div>
         </div>
         ${st&&st.can_shortcut?`<button type="button" class="btn" id="obShortcut" ${shortcutDone?'disabled':''}>${shortcutDone?ic('check',15)+' Shortcut on the desktop':ic('plus',15)+' Add a shortcut to the desktop'}</button>`:''}`;
     $('#root').innerHTML=`<div class="ob"><div class="ob-card">
       <div class="ob-side"><div class="logo" style="padding:0"><div class="logo-mark">${LOGO}</div><div><b style="font-size:17px">Eazy Invoice</b><small style="color:rgba(255,255,255,.75)">Simple invoicing</small></div></div>
         <div class="ob-steps">${['Your business','Start invoicing'].map((s,i)=>`<div class="${i===step?'on':i<step?'done':''}"><i>${i<step?ic('check',14):i+1}</i>${s}</div>`).join('')}</div>
-        <div class="note"><div class="my-badge"><a href="mailto:support@eazy.my" class="made-by" data-raw>Made by eazy.my</a></div>RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.</div></div>
+        <div class="note"><div class="my-badge"><a href="mailto:support@eazy.my" class="made-by" data-raw>Made by eazy.my</a></div>${WEB?'RM, SST, LHDN e-Invoice details and DuitNow built in. Your data stays on your own hosting.':'RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.'}</div></div>
       <div class="ob-main"><div class="ob-body" id="obBody">${body}</div>
         <div class="ob-nav">${step===1?`<button class="btn ghost" id="obDash">Go to dashboard</button>`:adding?`<button class="btn ghost" id="obCancel">${ic('back',15)} Cancel</button>`:'<span></span>'}
           <button class="btn primary" id="obNext" style="height:44px;padding:0 22px">${step===0?'Continue':'Create my first invoice'} ${ic('right',16)}</button></div></div>
@@ -6609,6 +6639,10 @@ TRX.ms.push([/^The message is filled in and (.+) is copied for you\.$/,"Mesej su
 TRX.zh.push([/^The message is filled in and (.+) is copied for you\.$/,"信息已填好，$1 也已经帮你复制好。"]);
 Object.assign(TR.ms,{"Send it by e-mail": "Hantar melalui e-mel", "Printed on every new invoice and added to e-mail messages.": "Dicetak pada setiap invois baharu dan ditambah dalam mesej e-mel.", "Send it by e-mail — it's marked as sent automatically.": "Hantar melalui e-mel — ia ditanda sebagai dihantar secara automatik.", "e.g. 012-345 6789": "cth. 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "Invois, resit, nota penghantaran dan mesej e-mel.", "By e-mail or as a PDF.": "Melalui e-mel atau sebagai PDF.", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "RM, SST, butiran e-Invois LHDN dan DuitNow tersedia. Tiada akaun, tiada awan — data anda kekal di komputer ini."});
 Object.assign(TR.zh,{"Send it by e-mail": "用电邮发送", "Printed on every new invoice and added to e-mail messages.": "会印在每张新发票上，也会加进电邮信息里。", "Send it by e-mail — it's marked as sent automatically.": "用电邮发送——发送后会自动标记为已发送。", "e.g. 012-345 6789": "例如 012-345 6789", "Invoices, receipts, delivery orders and e-mail messages.": "发票、收据、送货单和电邮信息。", "By e-mail or as a PDF.": "用电邮发送，或存成 PDF。", "RM, SST, LHDN e-Invoice details and DuitNow built in. No account, no cloud — your data stays on this computer.": "内置 RM、SST、LHDN 电子发票资料和 DuitNow。不用注册账号，不用云端——资料只存在这台电脑里。"});
+Object.assign(TR.ms,{"Cannot reach the server. Check your internet connection and try again.": "Tidak dapat menghubungi pelayan. Semak sambungan internet anda dan cuba lagi.", "Log out": "Log keluar", "Log in": "Log masuk", "You log in with this password. Use one that is hard to guess, because this page is on the internet.": "Anda log masuk dengan kata laluan ini. Guna yang sukar diteka kerana halaman ini berada di internet.", "At least 8 characters": "Sekurang-kurangnya 8 aksara", "Use at least 8 characters.": "Gunakan sekurang-kurangnya 8 aksara.", "Everything is stored on your own web hosting. Download a backup now and then and keep it on your computer.": "Semuanya disimpan dalam hosting web anda sendiri. Muat turun sandaran sekali-sekala dan simpan dalam komputer anda.", "The update downloads and installs by itself — about a minute. Your data is backed up first and stays exactly as it is.": "Kemas kini dimuat turun dan dipasang sendiri — kira-kira seminit. Data anda disandarkan dahulu dan kekal seperti sedia ada.", "Earlier data found": "Data lama dijumpai", "Everything stays on your own hosting.": "Semuanya kekal dalam hosting anda sendiri.", "RM, SST, LHDN e-Invoice details and DuitNow built in. Your data stays on your own hosting.": "RM, SST, butiran e-Invois LHDN dan DuitNow sedia ada. Data anda kekal dalam hosting anda sendiri.", "Set a new password": "Tetapkan kata laluan baharu", "You can log in with it right away.": "Anda boleh terus log masuk dengannya.", "Enter your password to continue.": "Masukkan kata laluan anda untuk teruskan.", "Forgot your password?": "Lupa kata laluan?", "Open the file manager of your web hosting. In the": "Buka pengurus fail hosting web anda. Dalam folder", "folder of Eazy Invoice, create an empty file named": "Eazy Invoice, cipta fail kosong bernama", ", then reload this page. You can then set a new password. Your invoices are not touched.": ", kemudian muat semula halaman ini. Anda boleh menetapkan kata laluan baharu. Invois anda tidak disentuh.", "Too many wrong passwords. Please wait 15 minutes and try again.": "Terlalu banyak kata laluan salah. Sila tunggu 15 minit dan cuba lagi."});
+TRX.ms.push([/^Stored in (.+)\. A backup is also saved on the server every day you use it \(last 14 days\)\. Backup files work in the Windows app too\.$/,"Disimpan dalam $1. Sandaran juga disimpan di pelayan setiap hari anda menggunakannya (14 hari terakhir). Fail sandaran juga boleh digunakan dalam aplikasi Windows."]);
+Object.assign(TR.zh,{"Cannot reach the server. Check your internet connection and try again.": "连不上服务器，请检查网络后再试。", "Log out": "登出", "Log in": "登录", "You log in with this password. Use one that is hard to guess, because this page is on the internet.": "用这个密码登录。这个页面在网上，请用不容易猜到的密码。", "At least 8 characters": "至少 8 个字符", "Use at least 8 characters.": "密码至少要 8 个字符。", "Everything is stored on your own web hosting. Download a backup now and then and keep it on your computer.": "所有资料都存在你自己的网站主机里。记得偶尔下载备份，存在电脑里。", "The update downloads and installs by itself — about a minute. Your data is backed up first and stays exactly as it is.": "更新会自动下载并安装，大约一分钟。会先备份你的资料，资料不会有任何改变。", "Earlier data found": "找到之前的资料", "Everything stays on your own hosting.": "所有资料都留在你自己的主机。", "RM, SST, LHDN e-Invoice details and DuitNow built in. Your data stays on your own hosting.": "内置 RM、SST、LHDN 电子发票资料和 DuitNow。资料只存在你自己的主机里。", "Set a new password": "设置新密码", "You can log in with it right away.": "设好后马上就能登录。", "Enter your password to continue.": "请输入密码继续。", "Forgot your password?": "忘记密码？", "Open the file manager of your web hosting. In the": "打开网站主机的文件管理器，在 Eazy Invoice 的", "folder of Eazy Invoice, create an empty file named": "文件夹里新建一个空文件，名字叫", ", then reload this page. You can then set a new password. Your invoices are not touched.": "，然后刷新这个页面，就能设置新密码。你的发票不受影响。", "Too many wrong passwords. Please wait 15 minutes and try again.": "密码输错太多次，请等 15 分钟再试。"});
+TRX.zh.push([/^Stored in (.+)\. A backup is also saved on the server every day you use it \(last 14 days\)\. Backup files work in the Windows app too\.$/,"资料存放在 $1。使用当天会自动在服务器上多存一份备份（保留最近 14 天）。备份文件在 Windows 版也能用。"]);
 TRX.ms.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>TR.ms[a]+' '+b],
   [/^LHDN classification \(3 digits\)\. Leave empty to use (\S+)\.$/,'Klasifikasi LHDN (3 digit). Biarkan kosong untuk guna $1.']);
 TRX.zh.push([/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4})$/,(m,a,b)=>b+'年'+TR.zh[a]],

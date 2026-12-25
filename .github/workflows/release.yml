@@ -1,5 +1,5 @@
 # Windows build check on every push to main and every pull request.
-# Publishes a GitHub release (Eazy-Invoice.exe + latest.json) when main has an APP_VERSION that has no release yet,
+# Publishes a GitHub release (Eazy-Invoice.exe, eazy-invoice-web.zip and latest.json) when main has an APP_VERSION that has no release yet,
 # or when a version tag (v2.0.1, …) is pushed. Installed copies find the new version through latest.json.
 name: Build & release
 
@@ -14,7 +14,43 @@ permissions:
   contents: write
 
 jobs:
+  web:  # the web version (PHP): build the zip and compare it with the desktop app, on SQLite and on MariaDB
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.6
+        env:
+          MARIADB_ROOT_PASSWORD: test
+          MARIADB_DATABASE: eztest
+        ports: ["3307:3306"]
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: python -m pip install fpdf2 pillow
+
+      - name: Check PHP
+        run: php -v && find web -name "*.php" -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+
+      - name: Build eazy-invoice-web.zip
+        run: python build-tools/build_web.py
+
+      - name: Compare with the desktop app
+        env:
+          EAZY_TEST_MYSQL: 127.0.0.1:3307|eztest|root|test
+        run: python build-tools/test_web.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eazy-invoice-web
+          path: dist/eazy-invoice-web.zip
+
   build:
+    needs: web
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -115,6 +151,12 @@ jobs:
           Set-Content -Path notes.txt -Value $notes.Trim() -Encoding utf8
           Get-Content notes.txt
 
+      - uses: actions/download-artifact@v4
+        if: steps.rel.outputs.publish == 'true'
+        with:
+          name: eazy-invoice-web
+          path: dist
+
       - name: Publish release
         if: steps.rel.outputs.publish == 'true'
         shell: pwsh
@@ -122,5 +164,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python build-tools/make_release.py "$(Get-Content notes.txt -Raw)"
-          gh release create "${{ steps.rel.outputs.tag }}" dist/release/Eazy-Invoice.exe dist/release/latest.json `
+          gh release create "${{ steps.rel.outputs.tag }}" dist/release/Eazy-Invoice.exe dist/release/eazy-invoice-web.zip dist/release/latest.json `
             --target "${{ github.sha }}" --title "Eazy Invoice ${{ steps.rel.outputs.tag }}" --notes-file notes.txt
